@@ -113,8 +113,9 @@ struct PanelView: View {
             } else if visibleGroups.isEmpty {
                 Text("No queued or running jobs").foregroundStyle(.secondary)
             }
+            // CPU spans the full width; the runner types sit side by side below it.
+            if !store.snapshot.runners.isEmpty { CPUSection(store: store) }
             MasonryLayout(columns: store.columns, spacing: 7 * UIScale) {
-                if !store.snapshot.runners.isEmpty { CPUSection(store: store) }
                 ForEach(visibleGroups) { g in
                     BucketSection(group: g, store: store,
                                   bins: store.history.bins(bucket: g.bucket, period: store.period))
