@@ -37,6 +37,37 @@ func axisFormat(_ period: Period) -> Date.FormatStyle {
     period.seconds > 86400 ? .dateTime.month(.abbreviated).day() : .dateTime.hour().minute()
 }
 
+/// Time axis. Drops a label that sits so close to the right edge it would be cut off.
+func timeAxis(_ period: Period, end: Date) -> some AxisContent {
+    AxisMarks(values: .automatic(desiredCount: 5)) { value in
+        AxisGridLine()
+        if let d = value.as(Date.self), end.timeIntervalSince(d) > period.seconds * 0.06 {
+            AxisValueLabel(format: axisFormat(period)).font(.s(10))
+        }
+    }
+}
+
+/// Lays items out in `count` columns, filling each column top to bottom.
+struct Columns<Item, Content: View>: View {
+    let items: [Item]
+    let count: Int
+    let spacing: CGFloat
+    @ViewBuilder let content: (Item) -> Content
+
+    var body: some View {
+        let n = max(1, count)
+        let perColumn = Int((Double(items.count) / Double(n)).rounded(.up))
+        HStack(alignment: .top, spacing: 10 * UIScale) {
+            ForEach(0..<n, id: \.self) { c in
+                VStack(alignment: .leading, spacing: spacing) {
+                    ForEach(Array(items.enumerated()).filter { $0.offset / max(1, perColumn) == c }, id: \.offset) { content($0.element) }
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+    }
+}
+
 /// Transparent layer over a chart's plot that tracks the cursor and publishes a hover card.
 struct ChartHoverLayer: View {
     let proxy: ChartProxy
@@ -223,7 +254,7 @@ struct HistoryChart: View {
                     }
                 }
                 .chartXScale(domain: domain)
-                .chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) { AxisGridLine(); AxisValueLabel(format: axisFormat(period)).font(.s(10)) } }
+                .chartXAxis { timeAxis(period, end: domain.upperBound) }
                 .chartYAxis { AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { AxisGridLine(); AxisValueLabel().font(.s(10)) } }
                 .chartOverlay { proxy in
                     ChartHoverLayer(proxy: proxy, chart: id, period: period, store: store,
@@ -280,7 +311,7 @@ struct StackedCPUChart: View {
                 .chartForegroundStyleScale(domain: labels, range: labels.map(color))
                 .chartLegend(.hidden)
                 .chartXScale(domain: Date().addingTimeInterval(-period.seconds)...Date())
-                .chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) { AxisGridLine(); AxisValueLabel(format: axisFormat(period)).font(.s(10)) } }
+                .chartXAxis { timeAxis(period, end: Date()) }
                 .chartYAxis { AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { AxisGridLine(); AxisValueLabel().font(.s(10)) } }
                 .chartOverlay { proxy in
                     ChartHoverLayer(proxy: proxy, chart: id, period: period, store: store,
@@ -340,7 +371,9 @@ struct CPUSection: View {
             if running.isEmpty {
                 Text("No running jobs on self-hosted runners").font(.s(11)).foregroundStyle(.tertiary)
             }
-            ForEach(running.prefix(6), id: \.0.id) { j, c in
+            // Wide panel: jobs in columns so the CPU card doesn't leave the right side empty.
+            Columns(items: Array(running.prefix(6)), count: running.count > 1 ? store.columns : 1, spacing: 4 * UIScale) { item in
+                let (j, c) = item
                 HStack(spacing: 5 * UIScale) {
                     bar(c / maxNow, .green).frame(width: 60 * UIScale)
                     Text(cores(c)).font(.s(12, .bold).monospacedDigit()).foregroundStyle(.green).frame(width: 28 * UIScale, alignment: .trailing)
@@ -361,7 +394,7 @@ struct CPUSection: View {
             if !byGroup.ranking.isEmpty {
                 Text("Top \(store.cpuGroup.plural), \(store.period.rawValue) (core-hours)")
                     .font(.s(11, .semibold)).foregroundStyle(.secondary).padding(.top, 2)
-                ForEach(byGroup.ranking) { g in
+                Columns(items: byGroup.ranking, count: byGroup.ranking.count > 1 ? store.columns : 1, spacing: 4 * UIScale) { g in
                     HStack(spacing: 5 * UIScale) {
                         bar(g.coreHours / maxCH, .orange).frame(width: 60 * UIScale)
                         Text(String(format: g.coreHours < 10 ? "%.2f" : "%.0f", g.coreHours))
