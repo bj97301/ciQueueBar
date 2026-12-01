@@ -7,6 +7,40 @@ final class GitHubClient: @unchecked Sendable {
     private let t3 = T3Index()
     private(set) var rateRemaining: Int?
     private(set) var rateLimit: Int?
+    /// Last ETag and body per path. A request that sends the ETag and gets 304 Not Modified doesn't count against
+    /// GitHub's 5,000-an-hour limit, which this app shares with gh and every agent on the Mac. Saved to disk so a
+    /// relaunch or a --snapshot run starts warm.
+    private var etags: [String: (etag: String, body: Data)] = [:]
+    private var etagsDirty = false
+    /// Requests this refresh: [counted, not modified (free)], logged per refresh.
+    private var calls = [0, 0]
+    private static let etagFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("CIQueueBar/etags.json")
+    /// Repo list, refetched every 10 minutes rather than every refresh.
+    private var repoCache: (at: Date, repos: [String])?
+    /// Jobs per run, with the run's updated_at when fetched. A run whose updated_at hasn't moved reuses its jobs for
+    /// up to 2 minutes (step progress can lag that long); queued/started/finished changes move updated_at.
+    private var jobCache: [Int: (updated: String, at: Date, jobs: [String: Any])] = [:]
+
+    init() {
+        if let data = try? Data(contentsOf: Self.etagFile),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: [String: String]] {
+            for (path, v) in obj {
+                if let e = v["e"], let b = v["b"].flatMap({ Data(base64Encoded: $0) }) { etags[path] = (e, b) }
+            }
+        }
+    }
+
+    /// Writes the ETag cache, keeping the 400 most useful entries (list calls first, then the rest).
+    func saveETags() {
+        let snapshot: [String: (etag: String, body: Data)] = lock.withLock { defer { etagsDirty = false }; return etagsDirty ? etags : [:] }
+        guard !snapshot.isEmpty else { return }
+        let keep = snapshot.sorted { ($0.key.contains("/jobs") ? 1 : 0) < ($1.key.contains("/jobs") ? 1 : 0) }.prefix(400)
+        var obj: [String: [String: String]] = [:]
+        for (k, v) in keep { obj[k] = ["e": v.etag, "b": v.body.base64EncodedString()] }
+        try? FileManager.default.createDirectory(at: Self.etagFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: obj) { try? data.write(to: Self.etagFile, options: .atomic) }
+    }
 
     private static func parseDate(_ s: Any?) -> Date? {
         guard let s = s as? String else { return nil }
@@ -38,13 +72,19 @@ final class GitHubClient: @unchecked Sendable {
         req.setValue("Bearer \(try loadToken())", forHTTPHeaderField: "Authorization")
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("CIQueueBar", forHTTPHeaderField: "User-Agent")
+        let cached = lock.withLock { etags[path] }
+        if let cached { req.setValue(cached.etag, forHTTPHeaderField: "If-None-Match") }
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse {
             lock.withLock {
             if let r = (http.value(forHTTPHeaderField: "x-ratelimit-remaining")).flatMap(Int.init) { rateRemaining = r }
             if let r = (http.value(forHTTPHeaderField: "x-ratelimit-limit")).flatMap(Int.init) { rateLimit = r }
             if http.statusCode == 401 { token = nil }
+            if http.statusCode == 200, let e = http.value(forHTTPHeaderField: "ETag") { etags[path] = (e, data); etagsDirty = true }
             }
+            lock.withLock { calls[http.statusCode == 304 ? 1 : 0] += 1 }
+            if http.statusCode == 304, let cached { return try JSONSerialization.jsonObject(with: cached.body) }
             if http.statusCode >= 400 {
                 throw NSError(domain: "CIQueueBar", code: http.statusCode,
                               userInfo: [NSLocalizedDescriptionKey: "GitHub \(http.statusCode) for \(path)"])
@@ -55,13 +95,16 @@ final class GitHubClient: @unchecked Sendable {
 
     func repos(config: Config) async throws -> [String] {
         if let r = config.repos, !r.isEmpty { return r }
+        if let c = lock.withLock({ repoCache }), Date().timeIntervalSince(c.at) < 600 { return c.repos }
         let cutoff = Date().addingTimeInterval(-(config.recentDays ?? 2) * 86400)
         let arr = try await get("/user/repos?sort=pushed&per_page=100&affiliation=owner,collaborator,organization_member") as? [[String: Any]] ?? []
-        return arr.compactMap { r -> String? in
+        let list = arr.compactMap { r -> String? in
             guard let name = r["full_name"] as? String,
                   let pushed = Self.parseDate(r["pushed_at"]), pushed > cutoff else { return nil }
             return name
         }.prefix(config.maxRepos ?? 25).map { $0 }
+        lock.withLock { repoCache = (Date(), list) }
+        return list
     }
 
     func activeJobs(repo: String) async throws -> [Job] {
@@ -80,7 +123,14 @@ final class GitHubClient: @unchecked Sendable {
             var prNumbers = (run["pull_requests"] as? [[String: Any]] ?? []).compactMap { $0["number"] as? Int }
             if let c = commit, let m = c.range(of: #"Merge pull request #(\d+)"#, options: .regularExpression),
                let n = Int(c[m].filter(\.isNumber)) { prNumbers.append(n) }
-            let obj = try await get("/repos/\(repo)/actions/runs/\(id)/jobs?filter=latest&per_page=100") as? [String: Any]
+            let updated = run["updated_at"] as? String ?? ""
+            let obj: [String: Any]?
+            if let c = lock.withLock({ jobCache[id] }), c.updated == updated, Date().timeIntervalSince(c.at) < 120 {
+                obj = c.jobs
+            } else {
+                obj = try await get("/repos/\(repo)/actions/runs/\(id)/jobs?filter=latest&per_page=100") as? [String: Any]
+                if let obj { lock.withLock { jobCache[id] = (updated, Date(), obj) } }
+            }
             for j in obj?["jobs"] as? [[String: Any]] ?? [] {
                 let status = j["status"] as? String ?? ""
                 guard status != "completed" else { continue }
@@ -226,6 +276,13 @@ final class GitHubClient: @unchecked Sendable {
         s.repoCount = repos.count
         s.rateRemaining = rateRemaining
         s.rateLimit = rateLimit
+        // Drop cached jobs of runs that are no longer active, then persist ETags.
+        let active = Set(s.jobs.compactMap { j in j.url.flatMap { u -> Int? in
+            let parts = u.pathComponents; return parts.firstIndex(of: "runs").flatMap { Int(parts[$0 + 1]) } } })
+        lock.withLock { jobCache = jobCache.filter { active.contains($0.key) || Date().timeIntervalSince($0.value.at) < 300 } }
+        saveETags()
+        let c = lock.withLock { defer { calls = [0, 0] }; return calls }
+        debugLog("refresh: \(c[0]) GitHub calls counted, \(c[1]) not modified (free), \(s.jobs.count) active jobs, \(repos.count) repos")
         return s
     }
 }
