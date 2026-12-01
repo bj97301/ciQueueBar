@@ -44,9 +44,9 @@ struct Runner: Hashable, Identifiable {
 }
 
 enum Bucket: String, CaseIterable, Identifiable {
-    case mac = "Mac (self-hosted)"
-    case linux = "Linux (self-hosted)"
-    case harrison = "Harrison laptop (self-hosted)"
+    case mac = "Mac (command center)"
+    case linux = "Linux VM on the Mac"
+    case harrison = "Linux box (Harrison's laptop)"
     case blacksmith = "Blacksmith"
     case github = "GitHub-hosted"
     case other = "Other"

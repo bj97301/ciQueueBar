@@ -2,8 +2,8 @@
 
 A macOS menu bar app that shows your GitHub Actions job queue, grouped by where the jobs run:
 
-- **Mac**: self-hosted macOS runners
-- **Linux**: self-hosted Linux runners
+- **Mac (command center)**: self-hosted macOS runners
+- **Linux VM on the Mac**: self-hosted Linux runners in the VM
 - **Harrison laptop**: runners named `harrison-thinkpad-*` (or labelled `harrison-laptop`), kept apart from the Linux VM
 - **Blacksmith**: `blacksmith-*` runners
 - **GitHub**: GitHub-hosted `ubuntu-*`, `windows-*`, `macos-*`
