@@ -29,6 +29,7 @@ Click a job to open it on GitHub. History lives in `~/Library/Application Suppor
 ### CPU per job
 
 - **Local runners** (on the Mac running the app): CPU of each `Runner.Worker` process and everything under it, plus detached processes whose path is inside a `.../slots/<runner>/` folder. The runner name comes from the runner's `.runner` file.
+- **iOS simulators** a job drives run outside its process tree (under `launchd_sim`). A booted simulator's CPU counts toward a runner when its UDID shows up in that runner's job commands (`xcodebuild -destination id=…`, `simctl … <UDID>`). `CIQueueBar --cpu` prints the cores per local runner.
 - **Runners in a Linux VM or another host**: add the host to `sshCpuHosts`. The app runs `systemctl show 'actions.runner.*'` over ssh every 10 seconds and turns each service's CPUUsageNSec into cores. Jobs in Docker containers aren't counted (they run in the Docker daemon's cgroup).
 
 `CIQueueBar --snapshot out.png [--period 1D] [--group Repo|Branch|Workflow|Job] [--hover queue-linux|cpu-linux|cpu-group <unix time>]` renders that panel with live data to a PNG.

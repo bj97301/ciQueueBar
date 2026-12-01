@@ -276,6 +276,13 @@ MainActor.assumeIsolated {
         print(link.map { "\($0.title) [\($0.via)] \($0.url)" } ?? "no match")
         exit(0)
     }
+    // --cpu: print cores per local runner (job processes plus the simulator it drives), sampled once.
+    if args.contains("--cpu") {
+        for (name, c) in CPUSampler().sample(sshHosts: []).sorted(by: { $0.key < $1.key }) {
+            print(name, String(format: "%.2f", c))
+        }
+        exit(0)
+    }
     if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
         let period = args.firstIndex(of: "--period").flatMap { $0 + 1 < args.count ? Period(rawValue: args[$0 + 1]) : nil }
         app.setActivationPolicy(.prohibited)

@@ -1,7 +1,8 @@
 import Foundation
 
 /// Measures CPU per self-hosted runner, in cores (1.0 = one core fully busy).
-/// - Local runners: sums `ps` CPU over each Runner.Worker process and its descendants.
+/// - Local runners: sums `ps` CPU over each Runner.Worker process and its descendants, plus the iOS simulator
+///   the job drives (matched by its UDID in the job's commands).
 /// - Linux runners over ssh: delta of systemd CPUUsageNSec for each actions.runner.* service.
 final class CPUSampler: @unchecked Sendable {
     private var rootNames: [String: String] = [:]
@@ -32,12 +33,35 @@ final class CPUSampler: @unchecked Sendable {
         }
         var result: [String: Double] = [:]
         var counted = Set<Int>()
+        // Booted iOS simulators: launchd_sim .../CoreSimulator/Devices/<UDID>/... runs the simulator's processes
+        // outside the job's process tree, so a job's simulator is matched by its UDID showing up in the job's
+        // commands (xcodebuild -destination id=<UDID>, simctl ... <UDID>).
+        var simulators: [String: Int] = [:]   // UDID -> launchd_sim pid
+        for (pid, cmd) in commands where cmd.hasPrefix("launchd_sim ") {
+            if let r = cmd.range(of: "/CoreSimulator/Devices/") {
+                let udid = cmd[r.upperBound...].prefix { $0 != "/" }
+                if udid.count == 36 { simulators[String(udid)] = pid }
+            }
+        }
+        func treeCPU(_ root: Int) -> Double {
+            var total = 0.0, stack = [root]
+            while let p = stack.popLast() {
+                guard counted.insert(p).inserted else { continue }
+                total += cpu[p] ?? 0; stack += children[p] ?? []
+            }
+            return total
+        }
         for w in workers {
             // <root>/bin.x.y.z/Runner.Worker -> runner name from <root>/.runner
             let root = URL(fileURLWithPath: w.path).deletingLastPathComponent().path
             let name = runnerName(root: root)
-            var total = 0.0, stack = [w.pid]
-            while let p = stack.popLast() { counted.insert(p); total += cpu[p] ?? 0; stack += children[p] ?? [] }
+            var tree: [Int] = [], stack = [w.pid]
+            while let p = stack.popLast() { tree.append(p); stack += children[p] ?? [] }
+            var total = treeCPU(w.pid)
+            for (udid, simPid) in simulators where !counted.contains(simPid)
+                && tree.contains(where: { commands[$0]?.contains(udid) == true }) {
+                total += treeCPU(simPid)
+            }
             result[name, default: 0] += total / 100
         }
         // Detached leftovers (daemons a job started) still live under the slot's folder: .../slots/<runner>/...
