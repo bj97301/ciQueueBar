@@ -46,6 +46,7 @@ struct Runner: Hashable, Identifiable {
 enum Bucket: String, CaseIterable, Identifiable {
     case mac = "Mac (self-hosted)"
     case linux = "Linux (self-hosted)"
+    case harrison = "Harrison laptop (self-hosted)"
     case blacksmith = "Blacksmith"
     case github = "GitHub-hosted"
     case other = "Other"
@@ -58,6 +59,7 @@ enum Bucket: String, CaseIterable, Identifiable {
         switch self {
         case .mac: return "Mac"
         case .linux: return "Lnx"
+        case .harrison: return "Hrs"
         case .blacksmith: return "BS"
         case .github: return "GH"
         case .other: return "?"
@@ -68,13 +70,20 @@ enum Bucket: String, CaseIterable, Identifiable {
         switch self {
         case .mac: return "desktopcomputer"
         case .linux: return "server.rack"
+        case .harrison: return "laptopcomputer"
         case .blacksmith: return "hammer.fill"
         case .github: return "cloud.fill"
         case .other: return "questionmark.circle"
         }
     }
 
+    /// Harrison's ThinkPad runners: named harrison-thinkpad-N and labelled harrison-laptop.
+    static func isHarrison(name: String, labels: [String] = []) -> Bool {
+        name.lowercased().hasPrefix("harrison-thinkpad") || labels.contains { $0.lowercased() == "harrison-laptop" }
+    }
+
     static func forRunner(_ r: Runner) -> Bucket {
+        if isHarrison(name: r.name, labels: r.labels) { return .harrison }
         let os = r.os.lowercased()
         if os.contains("mac") { return .mac }
         if os.contains("linux") { return .linux }
@@ -82,11 +91,15 @@ enum Bucket: String, CaseIterable, Identifiable {
     }
 
     /// Classify a job by its `runs-on` labels. Known self-hosted runners win, then label heuristics.
-    static func classify(_ labels: [String], runners: [Runner]) -> Bucket {
+    /// A job that already runs on a laptop runner is the laptop's; a queued job is the laptop's only when it asks
+    /// for the harrison-laptop label (otherwise it shares labels with the VM runners and counts as Linux).
+    static func classify(_ labels: [String], runners: [Runner], runnerName: String? = nil) -> Bucket {
         let l = labels.map { $0.lowercased() }
+        if let n = runnerName, isHarrison(name: n) { return .harrison }
         if l.contains(where: { $0.hasPrefix("blacksmith") }) { return .blacksmith }
+        if l.contains("harrison-laptop") { return .harrison }
         let want = Set(l)
-        if !want.isEmpty, let r = runners.first(where: { want.isSubset(of: Set($0.labels.map { $0.lowercased() })) }) {
+        if !want.isEmpty, let r = runners.first(where: { forRunner($0) != .harrison && want.isSubset(of: Set($0.labels.map { $0.lowercased() })) }) {
             return forRunner(r)
         }
         if l.contains(where: { $0.hasPrefix("ubuntu-") || $0.hasPrefix("windows-") || $0.hasPrefix("macos-") || $0 == "ubuntu-latest" }) {
@@ -108,6 +121,9 @@ struct Config: Decodable {
     /// ssh arguments for Linux runner hosts, e.g. [["-F", "~/.ssh/vm.config", "my-vm"]].
     /// CPU per job is read from each runner's systemd service (actions.runner.*).
     var sshCpuHosts: [[String]]?
+    /// The sshCpuHosts entry that is Harrison's laptop (same arguments). Its whole-machine CPU is recorded too,
+    /// and it gets its own menu bar item. Unreachable (off or asleep) is normal for it.
+    var laptopHost: [String]?
     /// Hours of history to rebuild from GitHub on first launch (0 disables).
     var backfillHours: Double?
     /// Panel text size multiplier (default 2).
@@ -116,6 +132,9 @@ struct Config: Decodable {
     var columns: Int?
     /// T3 Code state database (default ~/.t3/userdata/statev2.sqlite).
     var t3StateDb: String?
+
+    /// First ssh host that isn't the laptop: the Linux VM, where runner CPUWeight changes are sent.
+    var vmHost: [String]? { sshCpuHosts?.first { $0 != laptopHost } }
 
     static var directory: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/ciqueuebar")
@@ -151,7 +170,7 @@ struct BucketGroup: Identifiable {
 extension Snapshot {
     var groups: [BucketGroup] {
         Bucket.allCases.compactMap { b in
-            let js = jobs.filter { Bucket.classify($0.labels, runners: runners) == b }
+            let js = jobs.filter { Bucket.classify($0.labels, runners: runners, runnerName: $0.runnerName) == b }
             let rs = runners.filter { Bucket.forRunner($0) == b }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             guard !js.isEmpty || !rs.isEmpty else { return nil }
             return BucketGroup(

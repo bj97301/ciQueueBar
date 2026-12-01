@@ -8,6 +8,10 @@ final class Store: ObservableObject {
     @Published var refreshing = false
     /// Runner name -> CPU cores in use.
     @Published var cpu: [String: Double] = [:]
+    /// Harrison's laptop right now: cores busy of its total; nil when unreachable (off, asleep) or not yet measured.
+    @Published var laptop: (busy: Double, cpus: Double)?
+    /// When the laptop last answered.
+    @Published var laptopSeen: Date?
     /// Bumped whenever history changes so charts redraw.
     @Published var historyVersion = 0
     @Published var maxHeight: CGFloat = 900
@@ -193,6 +197,7 @@ struct BucketSection: View {
             HStack(alignment: .firstTextBaseline) {
                 Label(group.bucket.rawValue, systemImage: group.bucket.symbol).font(.s(13, .bold))
                 Spacer()
+                if group.bucket == .harrison { LaptopStatusText(store: store) }
                 if !group.runners.isEmpty && groupCPU > 0.05 {
                     Text("CPU \(cores(groupCPU)) cores").font(.s(11).monospacedDigit()).foregroundStyle(.green)
                 }
@@ -205,10 +210,12 @@ struct BucketSection: View {
                 }
             }
             HistoryChart(bins: bins, period: store.period, bucket: group.bucket, store: store)
+            if group.bucket == .harrison { LaptopChart(runners: group.runners.map(\.name), store: store) }
             if !group.runners.isEmpty {
                 StackedCPUChart(id: "cpu-\(group.bucket.key)", title: "CPU cores per runner",
                                 points: store.history.runnerCPU(runners: group.runners.map(\.name), period: store.period),
-                                period: store.period, store: store)
+                                period: store.period, store: store,
+                                cap: group.bucket == .harrison ? (store.laptop?.cpus ?? laptopCoreCount) : hostCoreCount)
             }
             if !group.runners.isEmpty { RunnerStrip(runners: group.runners, cpu: store.cpu) }
             ForEach(group.queued) { JobRow(job: $0, cpu: nil, store: store) }

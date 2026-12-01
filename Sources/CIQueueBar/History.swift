@@ -10,6 +10,9 @@ struct Sample: Codable {
     var j: [String: JobRefs]? = nil
     /// Mean CPU per running job since the previous sample.
     var u: [JobCPU]? = nil
+    /// Harrison's laptop: mean cores busy on the whole machine (CI or not) since the previous sample;
+    /// absent when it was unreachable (off, asleep) or on older samples.
+    var h: Double? = nil
 }
 
 struct JobCPU: Codable {
@@ -172,6 +175,42 @@ final class HistoryStore {
             }
         }
         return out
+    }
+
+    /// Harrison's laptop per bin: cores used by CI runners and by everything else (total minus CI), for bins where the
+    /// laptop answered. Bins without a reading are zero, so offline reads as empty.
+    func laptopCPU(runners: [String], period: Period, count: Int = 120, now: Date = Date()) -> [RunnerCPUPoint] {
+        let end = now.timeIntervalSince1970, start = end - period.seconds
+        let width = period.seconds / Double(count)
+        var n = [Int](repeating: 0, count: count), reads = n
+        var ci = [Double](repeating: 0, count: count), total = ci
+        let wanted = Set(runners)
+        var seen = false
+        for s in samples where s.t >= start && s.t <= end {
+            let i = min(count - 1, Int((s.t - start) / width))
+            n[i] += 1
+            guard let h = s.h else { continue }
+            seen = true
+            reads[i] += 1
+            total[i] += h
+            for (r, v) in s.c ?? [:] where wanted.contains(r) { ci[i] += v }
+        }
+        guard seen else { return [] }
+        var out: [RunnerCPUPoint] = []
+        for i in 0..<count where n[i] > 0 {
+            let d = Date(timeIntervalSince1970: start + (Double(i) + 0.5) * width)
+            let t = reads[i] > 0 ? total[i] / Double(reads[i]) : 0
+            let c = min(t, reads[i] > 0 ? ci[i] / Double(reads[i]) : 0)
+            out.append(RunnerCPUPoint(date: d, runner: "CI jobs", label: "CI jobs", cores: c,
+                                      detail: reads[i] == 0 ? "laptop unreachable (off or asleep)" : nil))
+            out.append(RunnerCPUPoint(date: d, runner: "Harrison's other use", label: "Other use", cores: max(0, t - c)))
+        }
+        return out
+    }
+
+    /// When the laptop last answered, for the "offline" label.
+    func laptopLastSeen() -> Date? {
+        samples.last { $0.h != nil }.map { Date(timeIntervalSince1970: $0.t) }
     }
 
     /// CPU per repo / branch / workflow / job: stacked points for the top groups and a ranking by core-hours.

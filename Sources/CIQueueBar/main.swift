@@ -4,6 +4,8 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    /// Harrison's laptop: its own item and graph, hidden unless config `laptopHost` is set.
+    private let laptopItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let client = GitHubClient()
     private let sampler = CPUSampler()
     private let applier = PriorityApplier()
@@ -17,12 +19,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Last 30 CPU samples (10 s apart) split into Mac / Linux cores, for the menu bar graph.
     private var cpuTrail: [(mac: Double, linux: Double)] = []
     private let hostCores = Double(ProcessInfo.processInfo.activeProcessorCount)
+    /// Laptop samples accumulated between history records (cores busy overall), like cpuSum.
+    private var laptopSum = 0.0
+    private var laptopCount = 0
+    /// Last 30 laptop samples: CI cores and total busy cores; nil when it didn't answer.
+    private var laptopTrail: [(ci: Double, total: Double)?] = []
     private var escMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem.button?.title = "CI …"
         statusItem.button?.target = self
-        statusItem.button?.action = #selector(toggle)
+        statusItem.button?.action = #selector(toggle(_:))
+        laptopItem.button?.title = ""
+        laptopItem.button?.target = self
+        laptopItem.button?.action = #selector(toggle(_:))
+        laptopItem.isVisible = Config.load().laptopHost != nil
+        store.laptopSeen = store.history.laptopLastSeen()
         popover.behavior = .transient
         popover.animates = false   // open and close instantly
         popover.delegate = self
@@ -45,8 +57,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         })
     }
 
-    @objc private func toggle() {
-        guard let b = statusItem.button else { return }
+    @objc private func toggle(_ sender: NSStatusBarButton) {
+        let b = sender
         debugLog("toggle: shown \(popover.isShown), app active \(NSApp.isActive)")
         if popover.isShown { popover.performClose(nil); return }
         // Room for header + footer + popover chrome; content grows up to the rest.
@@ -71,7 +83,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 guard let self, self.popover.isShown else { return }
                 let panel = self.popover.contentViewController?.view.window?.frame ?? .zero
                 let item = self.statusItem.button?.window?.frame ?? .zero
-                if panel.contains(at) || item.contains(at) {
+                let item2 = self.laptopItem.button?.window?.frame ?? .zero
+                if panel.contains(at) || item.contains(at) || item2.contains(at) {
                     debugLog("outside-click monitor: click at \(at) is inside panel \(panel) / item \(item); ignored")
                     return
                 }
@@ -132,18 +145,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func sampleCPU() {
-        let hosts = Config.load().sshCpuHosts ?? []
+        let config = Config.load()
+        let hosts = config.sshCpuHosts ?? []
         let sampler = sampler
         Task.detached {
-            let raw = sampler.sample(sshHosts: hosts)
-            // Never record more than this Mac's cores in total (see capToHost).
-            let sum = raw.values.reduce(0, +)
-            let c = sum > hostCoreCount ? raw.mapValues { $0 * hostCoreCount / sum } : raw
+            let raw = sampler.sample(sshHosts: hosts, laptopHost: config.laptopHost)
+            let laptop = sampler.lastLaptop()
+            // Never record more than a machine's cores in total (see capToHost): this Mac's for the Mac and the
+            // Linux VM, the laptop's own for its runners.
+            let isLaptop: (String) -> Bool = { Bucket.isHarrison(name: $0) }
+            func capped(_ d: [String: Double], _ cap: Double) -> [String: Double] {
+                let sum = d.values.reduce(0, +)
+                return sum > cap ? d.mapValues { $0 * cap / sum } : d
+            }
+            let c = capped(raw.filter { !isLaptop($0.key) }, hostCoreCount)
+                .merging(capped(raw.filter { isLaptop($0.key) }, laptop?.cpus ?? laptopCoreCount)) { a, _ in a }
             await MainActor.run {
                 self.store.cpu = c
                 for (k, v) in c { self.cpuSum[k, default: 0] += v }
                 self.cpuCount += 1
-                self.pushTrail(c)
+                self.store.laptop = laptop
+                if laptop != nil { self.store.laptopSeen = Date(); self.laptopSum += laptop!.busy; self.laptopCount += 1 }
+                self.pushTrail(c, laptop: laptop)
                 self.updateTitle()
                 self.applyPriorities()
             }
@@ -165,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 mac[rn] = p
             }
         }
-        let host = Config.load().sshCpuHosts?.first
+        let host = Config.load().vmHost
         let applier = applier
         Task.detached { applier.apply(mac: mac, macPids: pids, nice: nice, linux: linux, sshHost: host) }
     }
@@ -191,25 +214,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let rn = j.runnerName, let c = mean[rn], c >= 0.02 else { return nil }
             return JobCPU(r: j.repoShort, br: j.branch, w: j.workflow, n: j.name, rn: rn, c: c, t: j.t3?.title)
         }
-        store.history.append(Sample(t: Date().timeIntervalSince1970, b: b, c: mean.filter { $0.value >= 0.05 }, j: refs, u: usage))
+        let laptop = laptopCount > 0 ? laptopSum / Double(laptopCount) : nil
+        laptopSum = 0; laptopCount = 0
+        store.history.append(Sample(t: Date().timeIntervalSince1970, b: b, c: mean.filter { $0.value >= 0.05 }, j: refs, u: usage, h: laptop))
         store.historyVersion += 1
     }
 
-    private func pushTrail(_ c: [String: Double]) {
-        var mac = 0.0, linux = 0.0
+    private func pushTrail(_ c: [String: Double], laptop: (busy: Double, cpus: Double)?) {
+        var mac = 0.0, linux = 0.0, ci = 0.0
         let runners = Dictionary(store.snapshot.runners.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
         for (name, v) in c {
+            if Bucket.isHarrison(name: name) { ci += v; continue }   // the laptop has its own graph
             let isLinux = runners[name].map { Bucket.forRunner($0) == .linux } ?? name.lowercased().contains("linux")
             if isLinux { linux += v } else { mac += v }
         }
         cpuTrail.append((mac, linux))
         if cpuTrail.count > 30 { cpuTrail.removeFirst(cpuTrail.count - 30) }
+        laptopTrail.append(laptop.map { (min(ci, $0.busy), $0.busy) })
+        if laptopTrail.count > 30 { laptopTrail.removeFirst(laptopTrail.count - 30) }
     }
 
     /// Menu bar: CPU graph + "CI CPU % of this Mac" + queue counts, e.g. [▁▃▇] 35%  Mac 2▶  BS 1⏳
     private func updateTitle() {
         guard let button = statusItem.button else { return }
-        let active = store.snapshot.groups.filter { !$0.queued.isEmpty || !$0.running.isEmpty }
+        let active = store.snapshot.groups.filter { $0.bucket != .harrison && (!$0.queued.isEmpty || !$0.running.isEmpty) }
         let now = cpuTrail.last.map { $0.mac + $0.linux } ?? 0
         var parts: [String] = []
         if !cpuTrail.isEmpty { parts.append(String(format: "%.0f%%", 100 * now / max(1, hostCores))) }
@@ -232,30 +260,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         button.imagePosition = .imageLeft
         button.toolTip = String(format: "CI CPU: %.1f cores (Mac %.1f, Linux %.1f) of %.0f", now,
                                 cpuTrail.last?.mac ?? 0, cpuTrail.last?.linux ?? 0, hostCores)
+        updateLaptopTitle()
     }
 
-    /// iStat-style bar graph of the last 5 minutes: Linux (green) stacked under Mac (blue), full height = all cores.
-    private func cpuGraph() -> NSImage {
+    /// Laptop item: [▁▃▇] 37% (CI green under the rest of Harrison's use, full height = its CPUs), "—" when unreachable.
+    private func updateLaptopTitle() {
+        guard let button = laptopItem.button else { return }
+        let cpus = store.laptop?.cpus ?? laptopCoreCount
+        let live = laptopTrail.last ?? nil
+        let g = store.snapshot.groups.first { $0.bucket == .harrison }
+        var text = " " + (live.map { String(format: "%.0f%%", 100 * $0.total / cpus) } ?? "—")
+        if let g, !g.queued.isEmpty || !g.running.isEmpty {
+            text += "  " + (g.queued.isEmpty ? "" : "\(g.queued.count)⏳") + (g.running.isEmpty ? "" : "\(g.running.count)▶")
+        }
+        button.attributedTitle = NSAttributedString(string: text, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular),
+            .foregroundColor: live == nil ? NSColor.secondaryLabelColor.withAlphaComponent(0.6) : NSColor.labelColor])
+        let trail = Array(repeating: nil, count: max(0, 30 - laptopTrail.count)) + laptopTrail.suffix(30)
+        button.image = barGraph(trail.map { $0.map { (low: $0.ci, high: $0.total - $0.ci) } }, cap: cpus,
+                                low: .systemGreen, high: .systemOrange, dim: live == nil)
+        button.imagePosition = .imageLeft
+        button.toolTip = store.laptop.map { String(format: "Harrison's laptop: %.1f of %.0f cores busy (CI %.1f)", $0.busy, $0.cpus, live?.ci ?? 0) }
+            ?? "Harrison's laptop: unreachable (off or asleep)"
+    }
+
+    /// Bar graph of the last 5 minutes: `low` stacked under `high`, full height = `cap` cores; nil bars are empty.
+    private func barGraph(_ trail: [(low: Double, high: Double)?], cap: Double, low: NSColor, high: NSColor, dim: Bool) -> NSImage {
         let bars = 30, barW: CGFloat = 1.5, h: CGFloat = 16
         let size = NSSize(width: CGFloat(bars) * barW + 2, height: h)
-        let trail = Array(repeating: (mac: 0.0, linux: 0.0), count: max(0, bars - cpuTrail.count)) + cpuTrail.suffix(bars)
-        let cap = max(1, hostCores)
         let img = NSImage(size: size, flipped: false) { rect in
-            NSColor.labelColor.withAlphaComponent(0.12).setFill()
+            NSColor.labelColor.withAlphaComponent(dim ? 0.06 : 0.12).setFill()
             NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
             for (i, v) in trail.enumerated() {
+                guard let v else { continue }
                 let x = 1 + CGFloat(i) * barW
-                let lh = CGFloat(min(1, v.linux / cap)) * (h - 2)
-                let mh = CGFloat(min(1, (v.linux + v.mac) / cap)) * (h - 2) - lh
-                NSColor.systemGreen.setFill()
+                let lh = CGFloat(min(1, v.low / cap)) * (h - 2)
+                let hh = CGFloat(min(1, (v.low + v.high) / cap)) * (h - 2) - lh
+                low.withAlphaComponent(dim ? 0.4 : 1).setFill()
                 NSRect(x: x, y: 1, width: barW, height: lh).fill()
-                NSColor.systemBlue.setFill()
-                NSRect(x: x, y: 1 + lh, width: barW, height: max(0, mh)).fill()
+                high.withAlphaComponent(dim ? 0.4 : 1).setFill()
+                NSRect(x: x, y: 1 + lh, width: barW, height: max(0, hh)).fill()
             }
             return true
         }
         img.isTemplate = false
         return img
+    }
+
+    /// iStat-style bar graph of the last 5 minutes: Linux (green) stacked under Mac (blue), full height = all cores.
+    private func cpuGraph() -> NSImage {
+        let trail = Array(repeating: nil, count: max(0, 30 - cpuTrail.count)) + cpuTrail.suffix(30).map { Optional((low: $0.linux, high: $0.mac)) }
+        return barGraph(trail, cap: max(1, hostCores), low: .systemGreen, high: .systemBlue, dim: false)
     }
 
     private func openConfig() {
@@ -274,10 +329,12 @@ func renderSnapshot(to path: String, period: Period?, group: CPUGroup?, hover: (
     if let period { store.period = period }
     let config = Config.load()
     let sampler = CPUSampler()
-    _ = sampler.sample(sshHosts: config.sshCpuHosts ?? [])   // prime Linux CPU deltas
+    _ = sampler.sample(sshHosts: config.sshCpuHosts ?? [], laptopHost: config.laptopHost)   // prime Linux CPU deltas
     do { store.snapshot = try await GitHubClient().snapshot(config: config) } catch { store.error = error.localizedDescription }
     try? await Task.sleep(nanoseconds: 2_000_000_000)
-    store.cpu = sampler.sample(sshHosts: config.sshCpuHosts ?? [])
+    store.cpu = sampler.sample(sshHosts: config.sshCpuHosts ?? [], laptopHost: config.laptopHost)
+    store.laptop = sampler.lastLaptop()
+    store.laptopSeen = store.laptop != nil ? Date() : store.history.laptopLastSeen()
     store.updated = Date()
     let view = PanelView(store: store, scrolls: false)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -319,7 +376,7 @@ MainActor.assumeIsolated {
         _ = sampler.sample(sshHosts: [])
         let (pids, nice) = sampler.lastLocal()
         if runner.contains("linux") {
-            let host = Config.load().sshCpuHosts?.first
+            let host = Config.load().vmHost
             let unit = "actions.runner.electro-and-co.\(runner).service"
             // Job id -1 so a Normal here restores the hook default even though this process never changed it.
             applier.apply(mac: [:], macPids: [:], nice: nice,

@@ -7,7 +7,13 @@ import Foundation
 final class CPUSampler: @unchecked Sendable {
     private var rootNames: [String: String] = [:]
     private var linuxPrev: [String: (ns: UInt64, at: Date)] = [:]
+    /// Previous /proc/stat reading of the laptop (busy and total jiffies).
+    private var laptopPrev: (busy: UInt64, total: UInt64)?
+    /// Whole-laptop CPU from the last sample: cores busy of `cpus`; nil when it didn't answer.
+    private(set) var laptop: (busy: Double, cpus: Double)?
     private let lock = NSLock()
+    /// Guards linuxPrev / laptop state, which hosts update concurrently.
+    private let hostLock = NSLock()
     /// From the last sample: process ids per local runner (job tree, its simulator, detached leftovers) and nice values.
     private(set) var localPids: [String: [Int32]] = [:]
     private(set) var niceValues: [Int32: Int] = [:]
@@ -17,10 +23,23 @@ final class CPUSampler: @unchecked Sendable {
         return (localPids, niceValues)
     }
 
-    func sample(sshHosts: [[String]]) -> [String: Double] {
+    func lastLaptop() -> (busy: Double, cpus: Double)? {
+        hostLock.lock(); defer { hostLock.unlock() }
+        return laptop
+    }
+
+    /// Hosts are sampled concurrently, so an unreachable one (the laptop, asleep) never delays the others.
+    func sample(sshHosts: [[String]], laptopHost: [String]? = nil) -> [String: Double] {
         lock.lock(); defer { lock.unlock() }
         var out = localRunners()
-        for host in sshHosts { out.merge(linuxRunners(host), uniquingKeysWith: +) }
+        var results = [[String: Double]](repeating: [:], count: sshHosts.count)
+        let resultLock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: sshHosts.count) { i in
+            let r = linuxRunners(sshHosts[i], isLaptop: sshHosts[i] == laptopHost)
+            resultLock.lock(); results[i] = r; resultLock.unlock()
+        }
+        for r in results { out.merge(r, uniquingKeysWith: +) }
+        if laptopHost == nil || !sshHosts.contains(laptopHost!) { hostLock.lock(); laptop = nil; hostLock.unlock() }
         return out
     }
 
@@ -102,11 +121,17 @@ final class CPUSampler: @unchecked Sendable {
         return name
     }
 
-    private func linuxRunners(_ host: [String]) -> [String: Double] {
-        let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+    private func linuxRunners(_ host: [String], isLaptop: Bool) -> [String: Double] {
+        // The laptop also reports its total CPU (/proc/stat) and core count in the same ssh call.
+        let probe = isLaptop ? "head -1 /proc/stat; echo cpus=$(nproc); echo; " : ""
+        let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=1"]
             + host.map { ($0 as NSString).expandingTildeInPath }
-            + ["systemctl show -p Id -p CPUUsageNSec 'actions.runner.*'"]
-        guard let text = run("/usr/bin/ssh", args, timeout: 8) else { return [:] }
+            + [probe + "systemctl show -p Id -p CPUUsageNSec 'actions.runner.*'"]
+        guard let text = run("/usr/bin/ssh", args, timeout: 7) else {
+            if isLaptop { hostLock.lock(); laptop = nil; hostLock.unlock() }
+            return [:]
+        }
+        hostLock.lock(); defer { hostLock.unlock() }
         let now = Date()
         var result: [String: Double] = [:]
         for block in text.components(separatedBy: "\n\n") {
@@ -114,6 +139,7 @@ final class CPUSampler: @unchecked Sendable {
             for l in block.split(separator: "\n") {
                 if l.hasPrefix("Id=") { id = String(l.dropFirst(3)) }
                 if l.hasPrefix("CPUUsageNSec=") { ns = UInt64(l.dropFirst(13)) }
+                if isLaptop, l.hasPrefix("cpu ") { updateLaptop(stat: l, block: block) }
             }
             // actions.runner.<owner>.<runner-name>.service
             guard var id, let ns, id.hasPrefix("actions.runner."), id.hasSuffix(".service") else { continue }
@@ -127,6 +153,21 @@ final class CPUSampler: @unchecked Sendable {
             linuxPrev[name] = (ns, now)
         }
         return result
+    }
+
+    /// "cpu user nice system idle iowait irq softirq steal …" jiffies -> cores busy since the previous reading.
+    private func updateLaptop(stat: Substring, block: String) {
+        let f = stat.split(separator: " ").dropFirst().prefix(8).compactMap { UInt64($0) }
+        guard f.count == 8,
+              let cpus = block.split(separator: "\n").first(where: { $0.hasPrefix("cpus=") }).flatMap({ Double($0.dropFirst(5)) })
+        else { return }
+        let total = f.reduce(0, +), busy = total - f[3] - f[4]   // not idle, not iowait
+        if let p = laptopPrev, total > p.total, busy >= p.busy {
+            laptop = (Double(busy - p.busy) / Double(total - p.total) * cpus, cpus)
+        } else {
+            laptop = nil   // first reading (or the laptop rebooted): nothing to compare with yet
+        }
+        laptopPrev = (busy, total)
     }
 
     private func run(_ exe: String, _ args: [String], timeout: TimeInterval = 5) -> String? {

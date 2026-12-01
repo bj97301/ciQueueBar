@@ -167,7 +167,7 @@ final class GitHubClient: @unchecked Sendable {
                         else { continue }
                         for j in jobs["jobs"] as? [[String: Any]] ?? [] {
                             guard let created = Self.parseDate(j["created_at"]) else { continue }
-                            out.append(Span(bucket: Bucket.classify(j["labels"] as? [String] ?? [], runners: runners),
+                            out.append(Span(bucket: Bucket.classify(j["labels"] as? [String] ?? [], runners: runners, runnerName: j["runner_name"] as? String),
                                             created: created,
                                             // queued jobs report started_at == created_at
                                             started: ["queued", "waiting", "pending"].contains(j["status"] as? String ?? "") ? nil : Self.parseDate(j["started_at"]),

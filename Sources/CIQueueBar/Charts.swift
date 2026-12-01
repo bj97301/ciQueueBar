@@ -279,16 +279,18 @@ struct HistoryChart: View {
 
 /// This Mac's cores: no CPU chart goes above it.
 let hostCoreCount = Double(ProcessInfo.processInfo.activeProcessorCount)
+/// Harrison's laptop (Ryzen 5 7535U): used until the laptop reports its own count.
+let laptopCoreCount = 12.0
 
 /// Scales each moment's series down proportionally when their total is over this Mac's cores. The Linux VM
 /// measures its own CPU time, which over-reports when the Mac is oversubscribed (its paused vCPUs still look busy),
 /// and `ps` reports a decaying average on the Mac side, so a raw total can read above what the Mac has.
-func capToHost(_ points: [RunnerCPUPoint]) -> [RunnerCPUPoint] {
+func capToHost(_ points: [RunnerCPUPoint], cap: Double = hostCoreCount) -> [RunnerCPUPoint] {
     let totals = Dictionary(grouping: points, by: \.date).mapValues { $0.reduce(0) { $0 + $1.cores } }
     return points.map { p in
         let t = totals[p.date] ?? 0
-        guard t > hostCoreCount else { return p }
-        return RunnerCPUPoint(date: p.date, runner: p.runner, label: p.label, cores: p.cores * hostCoreCount / t, detail: p.detail)
+        guard t > cap else { return p }
+        return RunnerCPUPoint(date: p.date, runner: p.runner, label: p.label, cores: p.cores * cap / t, detail: p.detail)
     }
 }
 
@@ -300,14 +302,18 @@ struct StackedCPUChart: View {
     let period: Period
     let store: Store
 
-    init(id: String, title: String, points: [RunnerCPUPoint], period: Period, store: Store) {
-        self.id = id; self.title = title; self.points = capToHost(points); self.period = period; self.store = store
+    /// Cores of the machine the series run on (this Mac by default).
+    let cap: Double
+
+    init(id: String, title: String, points: [RunnerCPUPoint], period: Period, store: Store, cap: Double = hostCoreCount) {
+        self.id = id; self.title = title; self.points = capToHost(points, cap: cap); self.period = period; self.store = store
+        self.cap = cap
     }
 
-    /// 5, 10 or 20… rounded up from the peak, never above this Mac's cores.
+    /// 5, 10 or 20… rounded up from the peak, never above the machine's cores.
     private func yMax(_ peak: Double) -> Double {
         let nice = [5.0, 10, 20, 40, 80].first { $0 >= peak * 1.02 } ?? peak
-        return min(nice, hostCoreCount)
+        return min(nice, cap)
     }
 
     private var labels: [String] { points.map(\.label).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } } }
@@ -449,5 +455,39 @@ struct CPUSection: View {
             }
         }
         .frame(height: 5 * UIScale)
+    }
+}
+
+// MARK: - Harrison's laptop
+
+/// "offline" / "3.2 of 12 cores" in the laptop section's header.
+struct LaptopStatusText: View {
+    @ObservedObject var store: Store
+
+    var body: some View {
+        if let l = store.laptop {
+            Text("laptop \(cores(l.busy)) of \(Int(l.cpus)) cores · \(Int((100 * l.busy / l.cpus).rounded()))%")
+                .font(.s(11).monospacedDigit()).foregroundStyle(.teal)
+        } else {
+            Text("laptop offline" + (store.laptopSeen.map { " · last seen \($0.formatted(.dateTime.month(.abbreviated).day().hour().minute()))" } ?? ""))
+                .font(.s(11)).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Whole-laptop CPU over the period: CI jobs (runner services) stacked under everything else Harrison does.
+struct LaptopChart: View {
+    let runners: [String]
+    let store: Store
+
+    var body: some View {
+        let points = store.history.laptopCPU(runners: runners, period: store.period)
+        if points.isEmpty {
+            Text("Laptop CPU: no readings yet (the laptop is read over ssh while it is on)")
+                .font(.s(10)).foregroundStyle(.tertiary)
+        } else {
+            StackedCPUChart(id: "cpu-laptop", title: "Laptop CPU cores, CI vs other use", points: points, period: store.period,
+                            store: store, cap: store.laptop?.cpus ?? laptopCoreCount)
+        }
     }
 }

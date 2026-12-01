@@ -4,6 +4,7 @@ A macOS menu bar app that shows your GitHub Actions job queue, grouped by where 
 
 - **Mac**: self-hosted macOS runners
 - **Linux**: self-hosted Linux runners
+- **Harrison laptop**: runners named `harrison-thinkpad-*` (or labelled `harrison-laptop`), kept apart from the Linux VM
 - **Blacksmith**: `blacksmith-*` runners
 - **GitHub**: GitHub-hosted `ubuntu-*`, `windows-*`, `macos-*`
 - **Other**: anything else
@@ -12,7 +13,7 @@ Jobs are matched to your registered self-hosted runners by label, so custom labe
 
 ![Panel](docs/panel.png)
 
-The menu bar shows a live bar graph of CI CPU for the last 5 minutes (Linux runners green, Mac runners blue, full height = all of this Mac's cores), the CI CPU as a percentage of this Mac, and queue counts like `Mac 3⏳1▶  BS 2▶` (queued ⏳, running ▶). Esc or a click anywhere else closes the panel. Click it for a panel (two columns when the screen is wide enough; it grows to fit the screen and closes when you click anywhere else) with:
+The menu bar shows a live bar graph of CI CPU for the last 5 minutes (Linux runners green, Mac runners blue, full height = all of this Mac's cores), the CI CPU as a percentage of this Mac, and queue counts like `Mac 3⏳1▶  BS 2▶` (queued ⏳, running ▶). Esc or a click anywhere else closes the panel. A second menu bar item shows Harrison's laptop (only when `laptopHost` is set): a bar graph of the last 5 minutes (CI green, the rest of Harrison's use orange, full height = the laptop's CPUs) and its total CPU %, or a dimmed "—" while it is off or asleep. Clicking either item opens the same panel. Click it for a panel (two columns when the screen is wide enough; it grows to fit the screen and closes when you click anywhere else) with:
 
 - every queued and running job: repo, workflow and run number, branch, who triggered it, commit title, wait or run time, current step, and **CPU cores the job is using**
 - your self-hosted runners and whether each is busy, idle or offline, with live CPU
@@ -24,9 +25,12 @@ The menu bar shows a live bar graph of CI CPU for the last 5 minutes (Linux runn
 
 ![Hover](docs/hover.png)
 
+**Harrison laptop section:** same charts as the other runner types (queued/running, CPU per runner, runner pills, jobs), plus **whole-laptop CPU** over the period: CI jobs (the runner services) stacked under everything else the laptop does. The total comes from `/proc/stat` deltas, read in the same ssh call as the runner units, and is stored in history (`h`, cores busy). Older history has no laptop entries. While the laptop is unreachable the header says "laptop offline · last seen …" and the chart reads empty. Runners are usually stopped, so they show offline until a job needs them.
+
 **Lowering a job or repo:** right-click a self-hosted job (in the job lists or the CPU card's "Right now" list) and choose **Low** for that job or for all of its repo's jobs. A low job shows an orange ⬇︎. Jobs are only ever lowered, never raised above how they run now, and this changes CPU share only: GitHub doesn't let anyone reorder its queue.
 
 - **Linux VM runners:** Low sets the runner's systemd `CPUWeight` to 10 over the `sshCpuHosts` ssh connection (others run at 100, truMoto at 1000 from the job hook). Normal puts the hook's value back.
+- **Harrison laptop runners:** Low has no effect there; CPUWeight changes go only to the Linux VM (the first `sshCpuHosts` entry that isn't `laptopHost`).
 - **Mac runners:** Low puts the job's processes, and the simulator it drives, into macOS background mode (efficiency cores, throttled disk). Normal takes them out. The first pass after launch clears background mode on every job that isn't Low.
 - Job choices are forgotten once the job finishes; repo choices stay until changed. `CIQueueBar --priority <runner> <normal|low> [owner/repo]` applies one once, for testing.
 
@@ -36,7 +40,7 @@ Click a job to open it on GitHub. History lives in `~/Library/Application Suppor
 
 - **Local runners** (on the Mac running the app): CPU of each `Runner.Worker` process and everything under it, plus detached processes whose path is inside a `.../slots/<runner>/` folder. The runner name comes from the runner's `.runner` file.
 - **iOS simulators** a job drives run outside its process tree (under `launchd_sim`). A booted simulator's CPU counts toward a runner when its UDID shows up in that runner's job commands (`xcodebuild -destination id=…`, `simctl … <UDID>`). `CIQueueBar --cpu` prints the cores per local runner.
-- **Runners in a Linux VM or another host**: add the host to `sshCpuHosts`. The app runs `systemctl show 'actions.runner.*'` over ssh every 10 seconds and turns each service's CPUUsageNSec into cores. Jobs in Docker containers aren't counted (they run in the Docker daemon's cgroup).
+- **Runners in a Linux VM or another host**: add the host to `sshCpuHosts`. The app runs `systemctl show 'actions.runner.*'` over ssh every 10 seconds and turns each service's CPUUsageNSec into cores. Hosts are sampled concurrently with a 3 s connect timeout, so an unreachable laptop never delays the VM's sample. Jobs in Docker containers aren't counted (they run in the Docker daemon's cgroup).
 
 `CIQueueBar --snapshot out.png [--period 1D] [--group Repo|Branch|Workflow|Job] [--hover queue-linux|cpu-linux|cpu-group <unix time>]` renders that panel with live data to a PNG.
 
@@ -63,9 +67,12 @@ Optional `~/.config/ciqueuebar/config.json`:
   "backfillHours": 24,
   "textScale": 1.5,
   "columns": 2,
-  "sshCpuHosts": [["-F", "~/.ssh/myvm.config", "my-linux-vm"]]
+  "sshCpuHosts": [["-F", "~/.ssh/myvm.config", "my-linux-vm"], ["harrison@192.168.1.10"]],
+  "laptopHost": ["harrison@192.168.1.10"]
 }
 ```
+
+`laptopHost` is the `sshCpuHosts` entry that is Harrison's laptop (same arguments): it adds whole-machine CPU, the laptop menu bar item, and keeps it out of the VM's priority changes. Keep the VM entry first.
 
 Without `repos`, it scans your repos (owned, collaborator, org member) pushed within `recentDays`.
 
