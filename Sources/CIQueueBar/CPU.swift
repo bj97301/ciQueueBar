@@ -8,6 +8,14 @@ final class CPUSampler: @unchecked Sendable {
     private var rootNames: [String: String] = [:]
     private var linuxPrev: [String: (ns: UInt64, at: Date)] = [:]
     private let lock = NSLock()
+    /// From the last sample: process ids per local runner (job tree, its simulator, detached leftovers) and nice values.
+    private(set) var localPids: [String: [Int32]] = [:]
+    private(set) var niceValues: [Int32: Int] = [:]
+
+    func lastLocal() -> (pids: [String: [Int32]], nice: [Int32: Int]) {
+        lock.lock(); defer { lock.unlock() }
+        return (localPids, niceValues)
+    }
 
     func sample(sshHosts: [[String]]) -> [String: Double] {
         lock.lock(); defer { lock.unlock() }
@@ -17,22 +25,25 @@ final class CPUSampler: @unchecked Sendable {
     }
 
     private func localRunners() -> [String: Double] {
-        guard let text = run("/bin/ps", ["-axo", "pid=,ppid=,pcpu=,command="]) else { return [:] }
+        guard let text = run("/bin/ps", ["-axo", "pid=,ppid=,pcpu=,nice=,command="]) else { return [:] }
         var children: [Int: [Int]] = [:]
         var cpu: [Int: Double] = [:]
         var workers: [(pid: Int, path: String)] = []
         var commands: [Int: String] = [:]
+        var nice: [Int32: Int] = [:]
         for line in text.split(separator: "\n") {
-            let f = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
-            guard f.count == 4, let pid = Int(f[0]), let ppid = Int(f[1]), let c = Double(f[2]) else { continue }
+            let f = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
+            guard f.count == 5, let pid = Int(f[0]), let ppid = Int(f[1]), let c = Double(f[2]) else { continue }
             children[ppid, default: []].append(pid)
             cpu[pid] = c
-            let cmd = String(f[3])
+            nice[Int32(pid)] = Int(f[3]) ?? 0
+            let cmd = String(f[4])
             commands[pid] = cmd
             if let r = cmd.range(of: "/Runner.Worker") { workers.append((pid, String(cmd[..<r.lowerBound]))) }
         }
         var result: [String: Double] = [:]
         var counted = Set<Int>()
+        var pids: [String: [Int32]] = [:]
         // Booted iOS simulators: launchd_sim .../CoreSimulator/Devices/<UDID>/... runs the simulator's processes
         // outside the job's process tree, so a job's simulator is matched by its UDID showing up in the job's
         // commands (xcodebuild -destination id=<UDID>, simctl ... <UDID>).
@@ -43,11 +54,12 @@ final class CPUSampler: @unchecked Sendable {
                 if udid.count == 36 { simulators[String(udid)] = pid }
             }
         }
-        func treeCPU(_ root: Int) -> Double {
+        func treeCPU(_ root: Int, _ runner: String) -> Double {
             var total = 0.0, stack = [root]
             while let p = stack.popLast() {
                 guard counted.insert(p).inserted else { continue }
                 total += cpu[p] ?? 0; stack += children[p] ?? []
+                pids[runner, default: []].append(Int32(p))
             }
             return total
         }
@@ -57,10 +69,10 @@ final class CPUSampler: @unchecked Sendable {
             let name = runnerName(root: root)
             var tree: [Int] = [], stack = [w.pid]
             while let p = stack.popLast() { tree.append(p); stack += children[p] ?? [] }
-            var total = treeCPU(w.pid)
+            var total = treeCPU(w.pid, name)
             for (udid, simPid) in simulators where !counted.contains(simPid)
                 && tree.contains(where: { commands[$0]?.contains(udid) == true }) {
-                total += treeCPU(simPid)
+                total += treeCPU(simPid, name)
             }
             result[name, default: 0] += total / 100
         }
@@ -68,8 +80,13 @@ final class CPUSampler: @unchecked Sendable {
         for (pid, cmd) in commands where !counted.contains(pid) && (cpu[pid] ?? 0) > 0 {
             guard let r = cmd.range(of: "/slots/") else { continue }
             let name = cmd[r.upperBound...].prefix { $0 != "/" && $0 != " " }
-            if !name.isEmpty, !cmd.contains("Runner.Listener") { result[String(name), default: 0] += (cpu[pid] ?? 0) / 100 }
+            if !name.isEmpty, !cmd.contains("Runner.Listener") {
+                result[String(name), default: 0] += (cpu[pid] ?? 0) / 100
+                pids[String(name), default: []].append(Int32(pid))
+            }
         }
+        localPids = pids
+        niceValues = nice
         return result
     }
 

@@ -26,6 +26,24 @@ final class Store: ObservableObject {
     let history = HistoryStore()
     /// Snapshot mode turns this off so its settings don't change the app's.
     var persist = true
+    /// CPU priorities chosen by right-clicking a job.
+    @Published var priorities = Priorities.load()
+    /// Called after a priority change so it applies right away instead of at the next sample.
+    var onPriorityChange: () -> Void = {}
+
+    func setPriority(job: Job, _ p: Priority) {
+        priorities.set(job: job, p)
+        if persist { priorities.save() }
+        debugLog("priority: job \(job.id) \(job.repoShort)/\(job.name) -> \(p.label)")
+        onPriorityChange()
+    }
+
+    func setPriority(repo: String, _ p: Priority) {
+        priorities.set(repo: repo, p)
+        if persist { priorities.save() }
+        debugLog("priority: repo \(repo) -> \(p.label)")
+        onPriorityChange()
+    }
 
     func cpu(for runners: [Runner]) -> Double {
         runners.reduce(0) { $0 + (cpu[$1.name] ?? 0) }
@@ -193,8 +211,8 @@ struct BucketSection: View {
                                 period: store.period, store: store)
             }
             if !group.runners.isEmpty { RunnerStrip(runners: group.runners, cpu: store.cpu) }
-            ForEach(group.queued) { JobRow(job: $0, cpu: nil) }
-            ForEach(group.running) { JobRow(job: $0, cpu: $0.runnerName.flatMap { store.cpu[$0] }) }
+            ForEach(group.queued) { JobRow(job: $0, cpu: nil, store: store) }
+            ForEach(group.running) { JobRow(job: $0, cpu: $0.runnerName.flatMap { store.cpu[$0] }, store: store) }
             if group.queued.isEmpty && group.running.isEmpty {
                 Text("Idle").font(.s(11)).foregroundStyle(.secondary)
             }
@@ -235,6 +253,7 @@ struct RunnerStrip: View {
 struct JobRow: View {
     let job: Job
     let cpu: Double?
+    @ObservedObject var store: Store
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -244,6 +263,7 @@ struct JobRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline) {
                         Text(job.name).font(.s(12, .semibold)).lineLimit(1)
+                        PriorityBadge(priority: store.priorities.effective(job))
                         Spacer(minLength: 6)
                         if let c = cpu {
                             Text("CPU \(cores(c))").font(.s(11).monospacedDigit()).foregroundStyle(.green)
@@ -273,6 +293,7 @@ struct JobRow: View {
             }
             .contentShape(Rectangle())
             .onTapGesture { debugLog("tap: job \(job.url?.absoluteString ?? "-")"); if let u = job.url { NSWorkspace.shared.open(u) } }
+            .priorityMenu(job, store)
         .help(job.labels.joined(separator: ", "))
     }
 

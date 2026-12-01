@@ -24,6 +24,12 @@ The menu bar shows a live bar graph of CI CPU for the last 5 minutes (Linux runn
 
 ![Hover](docs/hover.png)
 
+**Lowering a job or repo:** right-click a self-hosted job (in the job lists or the CPU card's "Right now" list) and choose **Low** for that job or for all of its repo's jobs. A low job shows an orange ⬇︎. Jobs are only ever lowered, never raised above how they run now, and this changes CPU share only: GitHub doesn't let anyone reorder its queue.
+
+- **Linux VM runners:** Low sets the runner's systemd `CPUWeight` to 10 over the `sshCpuHosts` ssh connection (others run at 100, truMoto at 1000 from the job hook). Normal puts the hook's value back.
+- **Mac runners:** Low puts the job's processes, and the simulator it drives, into macOS background mode (efficiency cores, throttled disk). Normal takes them out. The first pass after launch clears background mode on every job that isn't Low.
+- Job choices are forgotten once the job finishes; repo choices stay until changed. `CIQueueBar --priority <runner> <normal|low> [owner/repo]` applies one once, for testing.
+
 Click a job to open it on GitHub. History lives in `~/Library/Application Support/CIQueueBar/history.jsonl` (30 days). On first launch the last 24 hours of queue history is rebuilt from GitHub job timestamps; CPU history starts when the app does.
 
 ### CPU per job

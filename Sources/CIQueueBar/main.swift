@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let client = GitHubClient()
     private let sampler = CPUSampler()
+    private let applier = PriorityApplier()
     private let store = Store()
     private let popover = NSPopover()
     private var timers: [Timer] = []
@@ -32,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onQuit: { NSApp.terminate(nil) }))
         host.sizingOptions = [.preferredContentSize]
         popover.contentViewController = host
+        store.onPriorityChange = { [weak self] in self?.applyPriorities() }
         refresh()
         sampleCPU()
         let interval = max(15, Config.load().refreshSeconds ?? 60)
@@ -113,6 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let s = try await client.snapshot(config: config)
                 store.snapshot = s
                 store.error = nil
+                if store.priorities.prune(live: Set(s.jobs.map(\.id))) { store.priorities.save() }
                 recordSample()
                 if store.history.samples.count <= 1 {
                     let older = await client.backfill(config: config, runners: s.runners)
@@ -139,8 +142,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.cpuCount += 1
                 self.pushTrail(c)
                 self.updateTitle()
+                self.applyPriorities()
             }
         }
+    }
+
+    /// Pushes the chosen CPU priorities onto the running jobs' processes (Mac) or runner services (Linux VM).
+    private func applyPriorities() {
+        let (pids, nice) = sampler.lastLocal()
+        var mac: [String: Priority] = [:]
+        var linux: [String: (job: Int, repo: String, priority: Priority, unit: String)] = [:]
+        let runners = Dictionary(store.snapshot.runners.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        for j in store.snapshot.jobs where j.isRunning {
+            guard let rn = j.runnerName else { continue }
+            let p = store.priorities.effective(j)
+            if let r = runners[rn], Bucket.forRunner(r) == .linux {
+                linux[rn] = (j.id, j.repo, p, "actions.runner.\(r.owner).\(rn).service")
+            } else if pids[rn] != nil {
+                mac[rn] = p
+            }
+        }
+        let host = Config.load().sshCpuHosts?.first
+        let applier = applier
+        Task.detached { applier.apply(mac: mac, macPids: pids, nice: nice, linux: linux, sshHost: host) }
     }
 
     private func recordSample() {
@@ -280,6 +304,30 @@ MainActor.assumeIsolated {
     if args.contains("--cpu") {
         for (name, c) in CPUSampler().sample(sshHosts: []).sorted(by: { $0.key < $1.key }) {
             print(name, String(format: "%.2f", c))
+        }
+        exit(0)
+    }
+    // --priority <runner> <normal|low> [owner/repo]: apply a priority to one runner's current job once
+    // (diagnostics; the app does this every 10 s from the panel's choices).
+    if let i = args.firstIndex(of: "--priority"), i + 2 < args.count,
+       let p = Priority.allCases.first(where: { $0.label.lowercased() == args[i + 2].lowercased() }) {
+        let runner = args[i + 1], repo = i + 3 < args.count ? args[i + 3] : ""
+        let sampler = CPUSampler(), applier = PriorityApplier()
+        _ = sampler.sample(sshHosts: [])
+        let (pids, nice) = sampler.lastLocal()
+        if runner.contains("linux") {
+            let host = Config.load().sshCpuHosts?.first
+            let unit = "actions.runner.electro-and-co.\(runner).service"
+            // Job id -1 so a Normal here restores the hook default even though this process never changed it.
+            applier.apply(mac: [:], macPids: [:], nice: nice,
+                          linux: [runner: (job: -1, repo: repo, priority: p == .normal ? .low : p, unit: unit)], sshHost: host)
+            if p == .normal {
+                applier.apply(mac: [:], macPids: [:], nice: nice,
+                              linux: [runner: (job: -2, repo: repo, priority: .normal, unit: unit)], sshHost: host)
+            }
+        } else {
+            applier.apply(mac: [runner: p], macPids: [runner: pids[runner] ?? []], nice: nice, linux: [:], sshHost: nil)
+            print("\(pids[runner]?.count ?? 0) processes")
         }
         exit(0)
     }

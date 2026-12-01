@@ -378,7 +378,10 @@ struct CPUSection: View {
                     bar(c / maxNow, .green).frame(width: 60 * UIScale)
                     Text(cores(c)).font(.s(12, .bold).monospacedDigit()).foregroundStyle(.green).frame(width: 28 * UIScale, alignment: .trailing)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text("\(j.repoShort) · \(j.branch ?? "?")").font(.s(11, .semibold)).lineLimit(1)
+                        HStack(spacing: 3 * UIScale) {
+                            Text("\(j.repoShort) · \(j.branch ?? "?")").font(.s(11, .semibold)).lineLimit(1)
+                            PriorityBadge(priority: store.priorities.effective(j))
+                        }
                         Text("\(j.workflow) / \(j.name) · \(j.runnerName ?? "")").font(.s(10)).foregroundStyle(.secondary).lineLimit(1)
                         if let t = j.t3 { T3Button(link: t) }
                     }
@@ -386,6 +389,7 @@ struct CPUSection: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture { debugLog("tap: hover job \(j.url?.absoluteString ?? "-")"); if let u = j.url { NSWorkspace.shared.open(u) } }
+                .priorityMenu(j, store)
             }
 
             StackedCPUChart(id: "cpu-group", title: "CPU cores by \(store.cpuGroup.rawValue.lowercased())",
