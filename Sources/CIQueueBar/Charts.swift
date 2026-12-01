@@ -277,6 +277,21 @@ struct HistoryChart: View {
 
 // MARK: - Stacked CPU chart
 
+/// This Mac's cores: no CPU chart goes above it.
+let hostCoreCount = Double(ProcessInfo.processInfo.activeProcessorCount)
+
+/// Scales each moment's series down proportionally when their total is over this Mac's cores. The Linux VM
+/// measures its own CPU time, which over-reports when the Mac is oversubscribed (its paused vCPUs still look busy),
+/// and `ps` reports a decaying average on the Mac side, so a raw total can read above what the Mac has.
+func capToHost(_ points: [RunnerCPUPoint]) -> [RunnerCPUPoint] {
+    let totals = Dictionary(grouping: points, by: \.date).mapValues { $0.reduce(0) { $0 + $1.cores } }
+    return points.map { p in
+        let t = totals[p.date] ?? 0
+        guard t > hostCoreCount else { return p }
+        return RunnerCPUPoint(date: p.date, runner: p.runner, label: p.label, cores: p.cores * hostCoreCount / t, detail: p.detail)
+    }
+}
+
 /// Stacked CPU cores per series (runner, repo, branch…) over the period. Hover lists each series at that moment.
 struct StackedCPUChart: View {
     let id: String
@@ -284,6 +299,16 @@ struct StackedCPUChart: View {
     let points: [RunnerCPUPoint]
     let period: Period
     let store: Store
+
+    init(id: String, title: String, points: [RunnerCPUPoint], period: Period, store: Store) {
+        self.id = id; self.title = title; self.points = capToHost(points); self.period = period; self.store = store
+    }
+
+    /// 5, 10 or 20… rounded up from the peak, never above this Mac's cores.
+    private func yMax(_ peak: Double) -> Double {
+        let nice = [5.0, 10, 20, 40, 80].first { $0 >= peak * 1.02 } ?? peak
+        return min(nice, hostCoreCount)
+    }
 
     private var labels: [String] { points.map(\.label).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } } }
     private func color(_ label: String) -> Color {
@@ -312,6 +337,7 @@ struct StackedCPUChart: View {
                 .chartLegend(.hidden)
                 .chartXScale(domain: Date().addingTimeInterval(-period.seconds)...Date())
                 .chartXAxis { timeAxis(period, end: Date()) }
+                .chartYScale(domain: 0...yMax(peak))
                 .chartYAxis { AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { AxisGridLine(); AxisValueLabel().font(.s(10)) } }
                 .chartOverlay { proxy in
                     ChartHoverLayer(proxy: proxy, chart: id, period: period, store: store,

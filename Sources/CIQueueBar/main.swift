@@ -135,7 +135,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let hosts = Config.load().sshCpuHosts ?? []
         let sampler = sampler
         Task.detached {
-            let c = sampler.sample(sshHosts: hosts)
+            let raw = sampler.sample(sshHosts: hosts)
+            // Never record more than this Mac's cores in total (see capToHost).
+            let sum = raw.values.reduce(0, +)
+            let c = sum > hostCoreCount ? raw.mapValues { $0 * hostCoreCount / sum } : raw
             await MainActor.run {
                 self.store.cpu = c
                 for (k, v) in c { self.cpuSum[k, default: 0] += v }
