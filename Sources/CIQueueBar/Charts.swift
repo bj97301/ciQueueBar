@@ -491,3 +491,135 @@ struct LaptopChart: View {
         }
     }
 }
+
+/// Harrison's laptop's memory, laid out like iStat Menus' memory panel: pressure and memory rings, the breakdown,
+/// the biggest programs and swap.
+struct LaptopMemoryView: View {
+    let memory: LaptopMemory
+
+    private var parts: [(label: String, bytes: Double, color: Color)] {
+        [("Apps", memory.apps, .orange), ("Kernel", memory.kernel, .blue), ("Shared", memory.shared, .pink)]
+    }
+
+    var body: some View {
+        let m = memory
+        HStack(alignment: .top, spacing: 14 * UIScale) {
+            HStack(spacing: 10 * UIScale) {
+                Ring(fraction: min(1, m.pressure / 100), segments: [(min(1, m.pressure / 100), m.pressure >= 10 ? .red : .orange)],
+                     value: String(format: "%.0f%%", m.pressure), label: "PRESSURE")
+                Ring(fraction: m.usedFraction, segments: parts.map { ($0.bytes / max(1, m.total), $0.color) },
+                     value: String(format: "%.0f%%", 100 * m.usedFraction), label: "MEMORY")
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(Array((parts + [("Cache", m.cache, Color.gray), ("Free", m.free, Color.secondary.opacity(0.4))]).enumerated()), id: \.offset) { _, p in
+                    row(dot: p.color, p.label, p.bytes)
+                }
+                Text("SWAP \(gb(m.swapUsed)) of \(gb(m.swapTotal))").font(.s(10).monospacedDigit()).foregroundStyle(.orange).padding(.top, 4)
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.1))
+                        Capsule().fill(Color.orange).frame(width: g.size.width * (m.swapTotal > 0 ? min(1, m.swapUsed / m.swapTotal) : 0))
+                    }
+                }
+                .frame(height: 5 * UIScale)
+            }
+            .frame(minWidth: 120 * UIScale)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("PROCESSES").font(.s(10, .bold)).foregroundStyle(.orange)
+                ForEach(Array(m.top.enumerated()), id: \.offset) { _, p in row(dot: nil, p.name, p.bytes) }
+            }
+            .frame(minWidth: 140 * UIScale)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func row(dot: Color?, _ label: String, _ bytes: Double) -> some View {
+        HStack(spacing: 5) {
+            if let dot { Circle().fill(dot).frame(width: 7, height: 7) }
+            Text(label).font(.s(11)).lineLimit(1)
+            Spacer(minLength: 8)
+            Text(gb(bytes)).font(.s(11).monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+
+    private func gb(_ bytes: Double) -> String {
+        bytes >= 1e9 ? String(format: "%.1f GB", bytes / 1e9) : String(format: "%.0f MB", bytes / 1e6)
+    }
+}
+
+/// A ring like iStat's: coloured segments around a dark track, the value and a label in the middle.
+private struct Ring: View {
+    let fraction: Double
+    let segments: [(Double, Color)]
+    let value: String
+    let label: String
+
+    var body: some View {
+        let size = 64 * UIScale
+        ZStack {
+            Circle().stroke(Color.primary.opacity(0.12), lineWidth: 6 * UIScale)
+            ForEach(Array(starts.enumerated()), id: \.offset) { i, start in
+                Circle()
+                    .trim(from: start, to: min(1, start + segments[i].0))
+                    .stroke(segments[i].1, style: StrokeStyle(lineWidth: 6 * UIScale, lineCap: .butt))
+                    .rotationEffect(.degrees(-90))
+            }
+            VStack(spacing: 0) {
+                Text(value).font(.s(15, .bold).monospacedDigit())
+                Text(label).font(.s(7, .semibold)).foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+
+    private var starts: [Double] {
+        var at = 0.0
+        return segments.map { s in defer { at += s.0 }; return at }
+    }
+}
+
+/// Fan % = RPM / the fastest the laptop's fan has been seen spinning (its fan level reads 255 even when stopped, so
+/// there's no direct %). Starts at 4500 RPM, a guess for this ThinkPad, until the fan has run faster.
+func laptopFanMaxRPM() -> Int { max(4500, UserDefaults.standard.integer(forKey: "laptopFanMaxRPM")) }
+
+/// Battery, charge rate, CPU temperature and fan of Harrison's laptop, in one line of the panel.
+struct LaptopSensorsRow: View {
+    let sensors: LaptopSensors
+
+    var body: some View {
+        let s = sensors
+        HStack(spacing: 16 * UIScale) {
+            item(s.onAC ? "battery.100percent.bolt" : battery(s.battery),
+                 "\(s.battery)%", !s.onAC && s.battery < 20 ? .red : .primary)
+            item("bolt", String(format: "%@%.1f W", s.watts < 0 ? "−" : "+", abs(s.watts)), s.watts < 0 ? .orange : .green,
+                 note: s.onAC ? s.status.lowercased() : "on battery")
+            if let t = s.tempC {
+                item("thermometer.medium", String(format: "%.0f °C", t), t >= 90 ? .red : t >= 75 ? .orange : .primary, note: "CPU")
+            }
+            if let rpm = s.fanRPM {
+                let max = laptopFanMaxRPM()
+                item("fan", String(format: "%.0f%%", min(100, 100 * Double(rpm) / Double(max))), .primary,
+                     note: "\(rpm) RPM").help("100% = \(max) RPM, the fastest the fan has been seen")
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func item(_ symbol: String, _ value: String, _ color: Color, note: String? = nil) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol).foregroundStyle(color)
+            Text(value).font(.s(12, .semibold).monospacedDigit()).foregroundStyle(color)
+            if let note { Text(note).font(.s(10)).foregroundStyle(.secondary) }
+        }
+    }
+
+    private func battery(_ pct: Int) -> String {
+        switch pct {
+        case ..<13: return "battery.0percent"
+        case ..<38: return "battery.25percent"
+        case ..<63: return "battery.50percent"
+        case ..<88: return "battery.75percent"
+        default: return "battery.100percent"
+        }
+    }
+}

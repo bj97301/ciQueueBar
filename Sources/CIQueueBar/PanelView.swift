@@ -10,6 +10,8 @@ final class Store: ObservableObject {
     @Published var cpu: [String: Double] = [:]
     /// Harrison's laptop right now: cores busy of its total; nil when unreachable (off, asleep) or not yet measured.
     @Published var laptop: (busy: Double, cpus: Double)?
+    /// Harrison's laptop's battery, charge rate, CPU temperature and fan; nil when unreachable.
+    @Published var laptopSensors: LaptopSensors?
     /// When the laptop last answered.
     @Published var laptopSeen: Date?
     /// Bumped whenever history changes so charts redraw.
@@ -211,6 +213,10 @@ struct BucketSection: View {
             }
             HistoryChart(bins: bins, period: store.period, bucket: group.bucket, store: store)
             if group.bucket == .harrison { LaptopChart(runners: group.runners.map(\.name), store: store) }
+            if group.bucket == .harrison, let s = store.laptopSensors {
+                LaptopSensorsRow(sensors: s)
+                if let m = s.memory { LaptopMemoryView(memory: m) }
+            }
             if !group.runners.isEmpty {
                 StackedCPUChart(id: "cpu-\(group.bucket.key)", title: "CPU cores per runner",
                                 points: store.history.runnerCPU(runners: group.runners.map(\.name), period: store.period),

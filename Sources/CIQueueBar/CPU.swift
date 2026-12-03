@@ -4,6 +4,43 @@ import Foundation
 /// - Local runners: sums `ps` CPU over each Runner.Worker process and its descendants, plus the iOS simulator
 ///   the job drives (matched by its UDID in the job's commands).
 /// - Linux runners over ssh: delta of systemd CPUUsageNSec for each actions.runner.* service.
+/// Harrison's laptop's battery, charge rate, CPU temperature and fan, read in the same ssh call as its CPU.
+struct LaptopSensors: Sendable {
+    var battery: Int
+    /// "Charging", "Discharging", "Not charging" (plugged in, held at its charge limit) or "Full".
+    var status: String
+    var onAC: Bool
+    /// Into the battery (+) or out of it (-), as Harrison's own battery-watts indicator shows. The laptop has no sensor
+    /// for the adapter's total input.
+    var watts: Double
+    /// CPU temperature (k10temp Tctl), °C.
+    var tempC: Double?
+    var fanRPM: Int?
+    var memory: LaptopMemory?
+}
+
+/// Harrison's laptop's memory from /proc/meminfo, /proc/pressure/memory and ps, in bytes.
+struct LaptopMemory: Sendable {
+    var total: Double
+    var available: Double
+    var free: Double
+    /// Programs' own memory (AnonPages), like macOS's "App".
+    var apps: Double
+    /// Kernel memory (Slab + KernelStack + PageTables), like macOS's "Wired".
+    var kernel: Double
+    /// tmpfs and shared memory (Shmem).
+    var shared: Double
+    /// File cache the kernel gives back when programs need it (Buffers + Cached - Shmem).
+    var cache: Double
+    var swapTotal: Double
+    var swapUsed: Double
+    /// Share of the last 10 s some task waited on memory (PSI "some avg10"), %.
+    var pressure: Double
+    /// Biggest programs by memory, summed over processes with the same name.
+    var top: [(name: String, bytes: Double)]
+    var usedFraction: Double { total > 0 ? (total - available) / total : 0 }
+}
+
 final class CPUSampler: @unchecked Sendable {
     private var rootNames: [String: String] = [:]
     private var linuxPrev: [String: (ns: UInt64, at: Date)] = [:]
@@ -11,6 +48,7 @@ final class CPUSampler: @unchecked Sendable {
     private var laptopPrev: (busy: UInt64, total: UInt64)?
     /// Whole-laptop CPU from the last sample: cores busy of `cpus`; nil when it didn't answer.
     private(set) var laptop: (busy: Double, cpus: Double)?
+    private(set) var laptopSensors: LaptopSensors?
     private let lock = NSLock()
     /// Guards linuxPrev / laptop state, which hosts update concurrently.
     private let hostLock = NSLock()
@@ -26,6 +64,11 @@ final class CPUSampler: @unchecked Sendable {
     func lastLaptop() -> (busy: Double, cpus: Double)? {
         hostLock.lock(); defer { hostLock.unlock() }
         return laptop
+    }
+
+    func lastLaptopSensors() -> LaptopSensors? {
+        hostLock.lock(); defer { hostLock.unlock() }
+        return laptopSensors
     }
 
     /// Hosts are sampled concurrently, so an unreachable one (the laptop, asleep) never delays the others.
@@ -122,13 +165,21 @@ final class CPUSampler: @unchecked Sendable {
     }
 
     private func linuxRunners(_ host: [String], isLaptop: Bool) -> [String: Double] {
-        // The laptop also reports its total CPU (/proc/stat) and core count in the same ssh call.
-        let probe = isLaptop ? "head -1 /proc/stat; echo cpus=$(nproc); echo; " : ""
+        // The laptop also reports its total CPU (/proc/stat), core count and sensors in the same ssh call. hwmon numbers
+        // change between boots, so the CPU sensor (k10temp) and the fan (thinkpad) are found by name.
+        let sensors = "b=/sys/class/power_supply; echo \"sensors=$(cat $b/BAT0/capacity) $(cat $b/AC*/online | head -1) "
+            + "$(cat $b/BAT0/power_now) $(cat $b/BAT0/status | tr ' ' _)\"; "
+            + "for h in /sys/class/hwmon/hwmon*; do case $(cat $h/name) in k10temp) echo temp=$(cat $h/temp1_input);; "
+            + "thinkpad) echo rpm=$(cat $h/fan1_input);; esac; done; "
+            + "grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|Shmem|AnonPages|Slab|KernelStack|PageTables|SwapTotal|SwapFree):' /proc/meminfo; "
+            + "echo \"psi=$(head -1 /proc/pressure/memory)\"; "
+            + "ps -eo rss=,comm= | awk '{r=$1; $1=\"\"; a[substr($0,2)]+=r} END {for (k in a) print \"proc=\" a[k] \" \" k}' | sort -t= -k2 -rn | head -5; "
+        let probe = isLaptop ? "head -1 /proc/stat; echo cpus=$(nproc); " + sensors + "echo; " : ""
         let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=1"]
             + host.map { ($0 as NSString).expandingTildeInPath }
             + [probe + "systemctl show -p Id -p CPUUsageNSec 'actions.runner.*'"]
         guard let text = run("/usr/bin/ssh", args, timeout: 7) else {
-            if isLaptop { hostLock.lock(); laptop = nil; hostLock.unlock() }
+            if isLaptop { hostLock.lock(); laptop = nil; laptopSensors = nil; hostLock.unlock() }
             return [:]
         }
         hostLock.lock(); defer { hostLock.unlock() }
@@ -139,7 +190,7 @@ final class CPUSampler: @unchecked Sendable {
             for l in block.split(separator: "\n") {
                 if l.hasPrefix("Id=") { id = String(l.dropFirst(3)) }
                 if l.hasPrefix("CPUUsageNSec=") { ns = UInt64(l.dropFirst(13)) }
-                if isLaptop, l.hasPrefix("cpu ") { updateLaptop(stat: l, block: block) }
+                if isLaptop, l.hasPrefix("cpu ") { updateLaptop(stat: l, block: block); laptopSensors = Self.sensors(block) }
             }
             // actions.runner.<owner>.<runner-name>.service
             guard var id, let ns, id.hasPrefix("actions.runner."), id.hasSuffix(".service") else { continue }
@@ -153,6 +204,45 @@ final class CPUSampler: @unchecked Sendable {
             linuxPrev[name] = (ns, now)
         }
         return result
+    }
+
+    /// Parses "sensors=<battery %> <AC 1|0> <µW> <status>", "temp=<m°C>" and "rpm=<n>".
+    private static func sensors(_ block: String) -> LaptopSensors? {
+        var temp: Double?, rpm: Int?, out: LaptopSensors?
+        var kb: [String: Double] = [:], pressure = 0.0, top: [(name: String, bytes: Double)] = []
+        for l in block.split(separator: "\n") {
+            if let colon = l.firstIndex(of: ":"), l.hasSuffix(" kB"),
+               let v = Double(l[l.index(after: colon)...].dropLast(3).trimmingCharacters(in: .whitespaces)) {
+                kb[String(l[..<colon])] = v
+            }
+            if l.hasPrefix("psi=some"), let r = l.range(of: "avg10=") {
+                pressure = Double(l[r.upperBound...].prefix { $0 != " " }) ?? 0
+            }
+            if l.hasPrefix("proc=") {
+                let f = l.dropFirst(5).split(separator: " ", maxSplits: 1)
+                if f.count == 2, let k = Double(f[0]) { top.append((String(f[1]), k * 1024)) }
+            }
+            if l.hasPrefix("temp=") { temp = Double(l.dropFirst(5)).map { $0 / 1000 } }
+            if l.hasPrefix("rpm=") { rpm = Int(l.dropFirst(4)) }
+            if l.hasPrefix("sensors=") {
+                let f = l.dropFirst(8).split(separator: " ")
+                guard f.count == 4, let pct = Int(f[0]), let uw = Double(f[2]) else { continue }
+                let status = f[3].replacingOccurrences(of: "_", with: " ")
+                out = LaptopSensors(battery: pct, status: status, onAC: f[1] == "1",
+                                    watts: (status == "Discharging" ? -1 : 1) * uw / 1e6, tempC: nil, fanRPM: nil)
+            }
+        }
+        out?.tempC = temp
+        out?.fanRPM = rpm
+        if let total = kb["MemTotal"], let avail = kb["MemAvailable"] {
+            let b = { (k: String) in (kb[k] ?? 0) * 1024 }
+            out?.memory = LaptopMemory(
+                total: total * 1024, available: avail * 1024, free: b("MemFree"), apps: b("AnonPages"),
+                kernel: b("Slab") + b("KernelStack") + b("PageTables"), shared: b("Shmem"),
+                cache: max(0, b("Buffers") + b("Cached") - b("Shmem")),
+                swapTotal: b("SwapTotal"), swapUsed: b("SwapTotal") - b("SwapFree"), pressure: pressure, top: top)
+        }
+        return out
     }
 
     /// "cpu user nice system idle iowait irq softirq steal …" jiffies -> cores busy since the previous reading.

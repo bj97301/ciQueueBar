@@ -24,6 +24,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Last 30 laptop samples: CI cores and total busy cores; nil when it didn't answer.
     private var laptopTrail: [(ci: Double, total: Double)?] = []
     private var escMonitor: Any?
+    /// When the panel last started closing. A click on the menu bar item while the panel is open closes the
+    /// (transient) panel on mouse-down, before the item's action runs on mouse-up; the action then sees it closed.
+    private var lastClose = Date.distantPast
+    /// Fastest the laptop's fan has been seen spinning: 100% for its fan % (see laptopFanMaxRPM()).
+    private var fanMaxRPM = laptopFanMaxRPM()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem.button?.title = "CI …"
@@ -56,6 +61,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let b = sender
         debugLog("toggle: shown \(popover.isShown), app active \(NSApp.isActive)")
         if popover.isShown { popover.performClose(nil); return }
+        // The panel was open and this same click closed it: leave it closed rather than showing it again.
+        if Date().timeIntervalSince(lastClose) < 0.5 { lastClose = .distantPast; return }
         // Room for header + footer + popover chrome; content grows up to the rest.
         let screen = b.window?.screen ?? NSScreen.main
         store.maxHeight = max(300, (screen?.visibleFrame.height ?? 900) - 130)
@@ -95,6 +102,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let event = MainActor.assumeIsolated { NSApp.currentEvent.map { "\($0.type.rawValue) win \($0.windowNumber) at \(NSEvent.mouseLocation)" } ?? "none" }
         debugLog("popoverShouldClose; app active \(MainActor.assumeIsolated { NSApp.isActive }); event \(event)\n\(stack)")
         return true
+    }
+
+    nonisolated func popoverWillClose(_ notification: Notification) {
+        MainActor.assumeIsolated { lastClose = Date() }
     }
 
     nonisolated func popoverDidClose(_ notification: Notification) {
@@ -145,6 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         Task.detached {
             let raw = sampler.sample(sshHosts: hosts, laptopHost: config.laptopHost)
             let laptop = sampler.lastLaptop()
+            let sensors = sampler.lastLaptopSensors()
             // Never record more than a machine's cores in total (see capToHost): this Mac's for the Mac and the
             // Linux VM, the laptop's own for its runners.
             let isLaptop: (String) -> Bool = { Bucket.isHarrison(name: $0) }
@@ -159,6 +171,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 for (k, v) in c { self.cpuSum[k, default: 0] += v }
                 self.cpuCount += 1
                 self.store.laptop = laptop
+                self.store.laptopSensors = sensors
+                if let rpm = sensors?.fanRPM, rpm > self.fanMaxRPM {
+                    self.fanMaxRPM = rpm
+                    UserDefaults.standard.set(rpm, forKey: "laptopFanMaxRPM")
+                }
                 if laptop != nil { self.store.laptopSeen = Date(); self.laptopSum += laptop!.busy; self.laptopCount += 1 }
                 self.pushTrail(c, laptop: laptop)
                 self.updateTitle()
@@ -282,6 +299,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             text(t, dim: live == nil)
             tip += "\n" + (store.laptop.map { String(format: "Harrison's laptop: %.1f of %.0f cores busy (CI %.1f)", $0.busy, $0.cpus, live?.ci ?? 0) }
                 ?? "Harrison's laptop: unreachable (off or asleep)")
+            // Battery, charge rate, CPU temperature, fan and memory: in the tooltip here, in full in the panel.
+            if let s = store.laptopSensors {
+                tip += String(format: "\nBattery %d%%, %@ (%@%.1f W)%@", s.battery, s.status.lowercased(),
+                              s.watts < 0 ? "−" : "+", abs(s.watts), s.onAC ? ", plugged in" : ", on battery")
+                if let t = s.tempC { tip += String(format: "\nCPU %.0f °C", t) }
+                if let m = s.memory {
+                    tip += String(format: "\nMemory %.1f of %.1f GB used, pressure %.0f%%, swap %.1f of %.1f GB",
+                                  (m.total - m.available) / 1e9, m.total / 1e9, m.pressure, m.swapUsed / 1e9, m.swapTotal / 1e9)
+                }
+                if let rpm = s.fanRPM { tip += "\nFan \(rpm) RPM (100% = \(fanMaxRPM) RPM, the fastest seen)" }
+            }
         }
         button.image = nil
         button.attributedTitle = title
@@ -338,6 +366,7 @@ func renderSnapshot(to path: String, period: Period?, group: CPUGroup?, hover: (
     try? await Task.sleep(nanoseconds: 2_000_000_000)
     store.cpu = sampler.sample(sshHosts: config.sshCpuHosts ?? [], laptopHost: config.laptopHost)
     store.laptop = sampler.lastLaptop()
+    store.laptopSensors = sampler.lastLaptopSensors()
     store.laptopSeen = store.laptop != nil ? Date() : store.history.laptopLastSeen()
     store.updated = Date()
     let view = PanelView(store: store, scrolls: false)
