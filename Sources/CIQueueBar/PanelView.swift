@@ -139,15 +139,28 @@ struct PanelView: View {
             }
             // CPU spans the full width; the runner types sit side by side below it.
             if !store.snapshot.runners.isEmpty { CPUSection(store: store) }
-            MasonryLayout(columns: store.columns, spacing: 7 * UIScale) {
-                ForEach(visibleGroups) { g in
-                    BucketSection(group: g, store: store,
-                                  bins: store.history.bins(bucket: g.bucket, period: store.period))
+            // Two columns: Bryan's Mac (its own runners and the Linux VM) on the left, Harrison's laptop and any cloud
+            // runners on the right. One column: everything in order.
+            if store.columns >= 2 {
+                HStack(alignment: .top, spacing: 7 * UIScale) {
+                    sections(visibleGroups.filter { $0.bucket == .mac || $0.bucket == .linux })
+                    sections(visibleGroups.filter { $0.bucket != .mac && $0.bucket != .linux })
                 }
+            } else {
+                sections(visibleGroups)
             }
         }
         .padding(7 * UIScale)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func sections(_ groups: [BucketGroup]) -> some View {
+        VStack(spacing: 7 * UIScale) {
+            ForEach(groups) { g in
+                BucketSection(group: g, store: store, bins: store.history.bins(bucket: g.bucket, period: store.period))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .top)
     }
 
     private func iconButton(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
@@ -363,38 +376,6 @@ struct T3Button: View {
 /// Width of one section column.
 let columnWidth: CGFloat = 540 * UIScale
 
-/// Places each section in the currently shorter column, keeping columns balanced.
-struct MasonryLayout: Layout {
-    var columns: Int
-    var spacing: CGFloat
-
-    private func arrange(width: CGFloat, subviews: Subviews) -> (frames: [CGRect], height: CGFloat) {
-        let n = max(1, columns)
-        let colW = (width - spacing * CGFloat(n - 1)) / CGFloat(n)
-        var heights = [CGFloat](repeating: 0, count: n)
-        var frames: [CGRect] = []
-        for v in subviews {
-            let h = v.sizeThatFits(ProposedViewSize(width: colW, height: nil)).height
-            let c = heights.indices.min { heights[$0] < heights[$1] } ?? 0
-            frames.append(CGRect(x: CGFloat(c) * (colW + spacing), y: heights[c], width: colW, height: h))
-            heights[c] += h + spacing
-        }
-        return (frames, max(0, (heights.max() ?? 0) - spacing))
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? columnWidth * CGFloat(columns)
-        return CGSize(width: width, height: arrange(width: width, subviews: subviews).height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let frames = arrange(width: bounds.width, subviews: subviews).frames
-        for (v, f) in zip(subviews, frames) {
-            v.place(at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY),
-                    proposal: ProposedViewSize(width: f.width, height: f.height))
-        }
-    }
-}
 
 /// Simple wrapping layout for runner pills.
 struct FlowLayout: Layout {
