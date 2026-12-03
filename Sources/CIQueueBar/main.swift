@@ -6,6 +6,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// One menu bar item: this Mac's CI graph and status, then Harrison's laptop's (when config `laptopHost` is set).
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let client = GitHubClient()
+    /// latest.json: the panel's live state for the remote iPhone view.
+    private let liveWriter = LiveStateWriter()
     private let sampler = CPUSampler()
     private let applier = PriorityApplier()
     private let store = Store()
@@ -55,7 +57,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onQuit: { NSApp.terminate(nil) }))
         host.sizingOptions = [.preferredContentSize]
         popover.contentViewController = host
-        store.onPriorityChange = { [weak self] in self?.applyPriorities() }
+        store.onPriorityChange = { [weak self] in
+            guard let self else { return }
+            self.applyPriorities()
+            self.liveWriter.write(self.store)
+        }
         refresh()
         sampleCPU()
         let interval = max(15, Config.load().refreshSeconds ?? 60)
@@ -146,6 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             store.updated = Date()
             store.refreshing = false
             updateTitle()
+            liveWriter.write(store)
         }
     }
 
