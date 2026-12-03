@@ -36,8 +36,8 @@ struct LaptopSensors: Sendable {
     var gpuMHz: Double?
     /// The whole chip's (CPU + GPU) power draw from amdgpu, W.
     var apuWatts: Double?
-    /// Biggest programs by CPU over the last sample (cores), summed over processes with the same name.
-    var topCPU: [(name: String, cores: Double)] = []
+    /// Biggest programs by CPU over the last sample (cores), summed over processes with the same name (count).
+    var topCPU: [(name: String, cores: Double, count: Int)] = []
 }
 
 /// Harrison's laptop's memory from /proc/meminfo, /proc/pressure/memory and ps, in bytes.
@@ -58,7 +58,7 @@ struct LaptopMemory: Sendable {
     /// Share of the last 10 s some task waited on memory (PSI "some avg10"), %.
     var pressure: Double
     /// Biggest programs by memory, summed over processes with the same name.
-    var top: [(name: String, bytes: Double)]
+    var top: [(name: String, bytes: Double, count: Int)]
     var usedFraction: Double { total > 0 ? (total - available) / total : 0 }
 }
 
@@ -204,7 +204,7 @@ final class CPUSampler: @unchecked Sendable {
             + "cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^/pst=/'; "
             + "grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|Shmem|AnonPages|Slab|KernelStack|PageTables|SwapTotal|SwapFree):' /proc/meminfo; "
             + "echo \"psi=$(head -1 /proc/pressure/memory)\"; "
-            + "ps -eo rss=,comm= | awk '{r=$1; $1=\"\"; a[substr($0,2)]+=r} END {for (k in a) print \"proc=\" a[k] \" \" k}' | sort -t= -k2 -rn | head -5; "
+            + "ps -eo rss=,comm= | awk '{r=$1; $1=\"\"; k=substr($0,2); a[k]+=r; n[k]++} END {for (k in a) print \"proc=\" a[k] \" \" n[k] \" \" k}' | sort -t= -k2 -rn | head -6; "
         let probe = isLaptop ? "head -1 /proc/stat; echo cpus=$(nproc); " + sensorProbe + "echo; " : ""
         let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=1"]
             + host.map { ($0 as NSString).expandingTildeInPath }
@@ -245,7 +245,7 @@ final class CPUSampler: @unchecked Sendable {
     /// Called with hostLock held.
     private func sensors(_ block: String) -> LaptopSensors? {
         var temp: Double?, rpm: Int?, out: LaptopSensors?
-        var kb: [String: Double] = [:], pressure = 0.0, top: [(name: String, bytes: Double)] = []
+        var kb: [String: Double] = [:], pressure = 0.0, top: [(name: String, bytes: Double, count: Int)] = []
         var batx: [Double]?, temps: [(name: String, c: Double)] = [], apu: [Double]?, gpu: [Double]?, fanLevel: String?
         var ticks: [Int: (name: String, t: UInt64)] = [:]
         for l in block.split(separator: "\n") {
@@ -274,8 +274,8 @@ final class CPUSampler: @unchecked Sendable {
                 pressure = Double(l[r.upperBound...].prefix { $0 != " " }) ?? 0
             }
             if l.hasPrefix("proc=") {
-                let f = l.dropFirst(5).split(separator: " ", maxSplits: 1)
-                if f.count == 2, let k = Double(f[0]) { top.append((String(f[1]), k * 1024)) }
+                let f = l.dropFirst(5).split(separator: " ", maxSplits: 2)
+                if f.count == 3, let k = Double(f[0]), let n = Int(f[1]) { top.append((String(f[2]), k * 1024, n)) }
             }
             if l.hasPrefix("temp=") { temp = Double(l.dropFirst(5)).map { $0 / 1000 } }
             if l.hasPrefix("rpm=") { rpm = Int(l.dropFirst(4)) }
@@ -307,12 +307,14 @@ final class CPUSampler: @unchecked Sendable {
         let now = Date()
         if let at = procPrevAt, now.timeIntervalSince(at) > 1 {
             let dt = now.timeIntervalSince(at)
-            var byName: [String: Double] = [:]
+            var byName: [String: (cores: Double, count: Int)] = [:]
             for (pid, p) in ticks {
-                guard let prev = procPrev[pid], p.t >= prev else { continue }
-                byName[p.name, default: 0] += Double(p.t - prev) / 100 / dt
+                // A process that started since the last reading counts all its CPU time so far.
+                let prev = procPrev[pid].flatMap { $0 <= p.t ? $0 : nil } ?? 0
+                byName[p.name, default: (0, 0)].cores += Double(p.t - prev) / 100 / dt
+                byName[p.name, default: (0, 0)].count += 1
             }
-            out?.topCPU = byName.filter { $0.value >= 0.01 }.sorted { $0.value > $1.value }.prefix(5).map { ($0.key, $0.value) }
+            out?.topCPU = byName.sorted { $0.value.cores > $1.value.cores }.prefix(6).map { ($0.key, $0.value.cores, $0.value.count) }
         }
         if !ticks.isEmpty { procPrev = ticks.mapValues(\.t); procPrevAt = now }
         if let total = kb["MemTotal"], let avail = kb["MemAvailable"] {

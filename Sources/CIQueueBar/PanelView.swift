@@ -214,9 +214,9 @@ struct BucketSection: View {
             HistoryChart(bins: bins, period: store.period, bucket: group.bucket, store: store)
             if group.bucket == .harrison { LaptopChart(runners: group.runners.map(\.name), store: store) }
             if group.bucket == .harrison, let s = store.laptopSensors {
-                LaptopSensorsRow(sensors: s)
+                LaptopSensorsRow(sensors: s, store: store)
                 if let m = s.memory { LaptopMemoryView(memory: m) }
-                LaptopProcessesView(sensors: s)
+                LaptopProcessesView(sensors: s, cpus: store.laptop?.cpus ?? laptopCoreCount)
                 LaptopGPUChart(store: store)
             }
             if !group.runners.isEmpty {
@@ -449,7 +449,8 @@ struct HoverOverlay: View {
     var body: some View {
         GeometryReader { root in
             if let h = model.info {
-                let w: CGFloat = 360 * UIScale
+                // Readout tables are short label / value pairs: narrower, so values sit near their labels.
+                let w: CGFloat = (h.content.isTable ? 270 : 360) * UIScale
                 let x = h.point.x + w + 16 > root.size.width ? max(4, h.point.x - w - 12) : h.point.x + 14
                 let y = min(max(4, h.point.y + 12), max(4, root.size.height - cardHeight - 4))
                 HoverCard(info: h)

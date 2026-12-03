@@ -16,6 +16,61 @@ enum HoverContent {
     case queue(Bin, Bucket)
     /// Any series chart: one row per series.
     case rows(title: String, rows: [HoverRow], footer: String?)
+    /// A readout's detail (battery, power, temperature…): a title, then sections of label / value rows.
+    case table(title: String, symbol: String, sections: [InfoSection])
+}
+
+extension HoverContent {
+    var isTable: Bool { if case .table = self { return true } else { return false } }
+}
+
+/// A titled group of rows in a `.table` hover card.
+struct InfoSection {
+    var title: String? = nil
+    var rows: [InfoRow]
+    /// Small print under the rows.
+    var note: String? = nil
+}
+
+struct InfoRow {
+    let label: String
+    let value: String
+    var color: Color? = nil
+    /// Indented under the row above (a part of it).
+    var indent = false
+    /// A total: bold, with a rule above.
+    var total = false
+}
+
+extension View {
+    /// Shows a `.table` hover card (in the panel's hover layer) while the pointer is over this view.
+    func infoHover(_ id: String, store: Store, _ content: @escaping () -> HoverContent) -> some View {
+        overlay(GeometryReader { geo in
+            let origin = geo.frame(in: .named("panel")).origin
+            Color.clear.contentShape(Rectangle()).onContinuousHover { phase in
+                let hover = store.hover
+                switch phase {
+                case .active(let p):
+                    let point = CGPoint(x: origin.x + p.x, y: origin.y + p.y)
+                    if let cur = hover.info, cur.chart == id {
+                        if abs(cur.point.x - point.x) + abs(cur.point.y - point.y) >= 2 {
+                            hover.info = HoverInfo(chart: id, date: cur.date, showDay: false, point: point, content: cur.content)
+                        }
+                        return
+                    }
+                    hover.info = HoverInfo(chart: id, date: Date(), showDay: false, point: point, content: content())
+                case .ended:
+                    if hover.info?.chart == id { hover.info = nil }
+                }
+            }
+            .onAppear {
+                // Snapshot mode (--hover <id> 0): pin this card.
+                guard store.pinnedHover?.chart == id else { return }
+                store.hover.info = HoverInfo(chart: id, date: Date(), showDay: false,
+                                             point: CGPoint(x: origin.x + 10, y: origin.y + geo.size.height), content: content())
+            }
+        })
+    }
 }
 
 final class HoverModel: ObservableObject {
@@ -152,6 +207,8 @@ struct HoverCard: View {
             case .queue(let bin, let bucket):
                 header(bucket.rawValue)
                 queue(bin)
+            case .table(let title, let symbol, let sections):
+                table(title, symbol, sections)
             case .rows(let title, let rows, let footer):
                 header(title)
                 if rows.isEmpty { Text("Nothing").foregroundStyle(.secondary) }
@@ -173,6 +230,41 @@ struct HoverCard: View {
         .padding(4 * UIScale)
         .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .windowBackgroundColor)).shadow(color: .black.opacity(0.5), radius: 8))
         .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.18)))
+    }
+
+    @ViewBuilder private func table(_ title: String, _ symbol: String, _ sections: [InfoSection]) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol).foregroundStyle(.secondary)
+            Text(title).font(.s(12, .bold))
+        }
+        .padding(.bottom, 2)
+        ForEach(Array(sections.enumerated()), id: \.offset) { i, sec in
+            VStack(alignment: .leading, spacing: 2) {
+                if let t = sec.title {
+                    Text(t.uppercased()).font(.s(9, .bold)).foregroundStyle(.orange).padding(.top, i == 0 ? 0 : 5)
+                } else if i > 0 {
+                    Divider().padding(.vertical, 3)
+                }
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 2) {
+                    ForEach(Array(sec.rows.enumerated()), id: \.offset) { _, r in
+                        if r.total { Divider().gridCellUnsizedAxes(.horizontal) }
+                        GridRow {
+                            HStack(spacing: 4) {
+                                if let c = r.color { Circle().fill(c).frame(width: 6, height: 6) }
+                                Text(r.label).foregroundStyle(r.indent ? .secondary : .primary).lineLimit(1)
+                            }
+                            .padding(.leading, r.indent ? 10 : 0)
+                            Text(r.value).monospacedDigit().fontWeight(r.total ? .bold : .semibold)
+                                .gridColumnAlignment(.trailing)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                    }
+                }
+                if let n = sec.note {
+                    Text(n).font(.s(9)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
+                }
+            }
+        }
     }
 
     private func header(_ title: String) -> some View {
@@ -607,32 +699,32 @@ func laptopDrawWatts(_ s: LaptopSensors) -> (watts: Double, measured: Bool)? {
 }
 
 /// Battery, power draw, CPU temperature, fan and GPU of Harrison's laptop, in one line of the panel; hover any of
-/// them for the detail.
+/// them for a table of detail.
 struct LaptopSensorsRow: View {
     let sensors: LaptopSensors
+    let store: Store
 
     var body: some View {
         let s = sensors
         HStack(spacing: 16 * UIScale) {
             item(s.onAC ? "battery.100percent.bolt" : battery(s.battery),
                  "\(s.battery)%", !s.onAC && s.battery < 20 ? .red : .primary, note: s.onAC ? "plugged in" : "on battery")
-                .help(batteryHelp(s))
+                .infoHover("laptop-battery", store: store) { batteryCard(s) }
             if let d = laptopDrawWatts(s) {
                 item("bolt", String(format: "%@%.0f W", d.measured ? "" : "≈", d.watts), .primary, note: "using")
-                    .help(powerHelp(s, d))
+                    .infoHover("laptop-power", store: store) { powerCard(s, d) }
             }
             if let t = s.tempC {
-                item("thermometer.medium", String(format: "%.0f °C", t), t >= 90 ? .red : t >= 75 ? .orange : .primary, note: "CPU")
-                    .help(s.temps.map { String(format: "%@  %.0f °C", $0.name, $0.c) }.joined(separator: "\n"))
+                item("thermometer.medium", String(format: "%.0f °C", t), tempColor(t) ?? .primary, note: "CPU")
+                    .infoHover("laptop-temp", store: store) { tempCard(s) }
             }
             if let rpm = s.fanRPM {
-                let max = laptopFanMaxRPM()
-                item("fan", String(format: "%.0f%%", min(100, 100 * Double(rpm) / Double(max))), .primary, note: "\(rpm) RPM")
-                    .help("Fan \(rpm) RPM, mode \(s.fanLevel ?? "?")\n100% = \(max) RPM, the fastest it has been seen"
-                          + (max == 4500 ? " (a guess until the fan runs faster)" : ""))
+                item("fan", String(format: "%.0f%%", fanPct(rpm)), .primary, note: "\(rpm) RPM")
+                    .infoHover("laptop-fan", store: store) { fanCard(s, rpm) }
             }
             if let g = s.gpuBusy {
-                item("cpu", String(format: "%.0f%%", g), g >= 80 ? .orange : .primary, note: "GPU").help(gpuHelp(s))
+                item("cpu", String(format: "%.0f%%", g), g >= 80 ? .orange : .primary, note: "GPU")
+                    .infoHover("laptop-gpu", store: store) { gpuCard(s) }
             }
             Spacer(minLength: 0)
         }
@@ -644,60 +736,90 @@ struct LaptopSensorsRow: View {
             Text(value).font(.s(12, .semibold).monospacedDigit()).foregroundStyle(color)
             if let note { Text(note).font(.s(10)).foregroundStyle(.secondary) }
         }
-        .contentShape(Rectangle())
     }
 
-    private func batteryHelp(_ s: LaptopSensors) -> String {
-        var lines = ["Battery \(s.battery)%, \(s.status.lowercased())"]
-        if let now = s.energyNow, let full = s.energyFull { lines.append(String(format: "%.1f of %.1f Wh", now, full)) }
-        if let full = s.energyFull, let design = s.energyDesign, design > 0 {
-            lines.append(String(format: "Health %.0f%% (holds %.1f Wh, %.1f Wh when new)", 100 * full / design, full, design))
+    private func w(_ v: Double) -> String { String(format: "%.1f W", v) }
+    private func tempColor(_ t: Double) -> Color? { t >= 90 ? .red : t >= 75 ? .orange : nil }
+    private func fanPct(_ rpm: Int) -> Double { min(100, 100 * Double(rpm) / Double(laptopFanMaxRPM())) }
+
+    private func batteryCard(_ s: LaptopSensors) -> HoverContent {
+        var now: [InfoRow] = [InfoRow(label: "Charge", value: "\(s.battery)%", color: !s.onAC && s.battery < 20 ? .red : .green),
+                              InfoRow(label: "State", value: s.status + (s.onAC ? ", plugged in" : ""))]
+        if let e = s.energyNow, let f = s.energyFull { now.append(InfoRow(label: "Energy", value: String(format: "%.1f of %.1f Wh", e, f))) }
+        if s.watts < -0.5, let e = s.energyNow {
+            now.append(InfoRow(label: "Time left", value: hm(e / -s.watts)))
+        } else if s.watts > 0.5, let e = s.energyNow, let f = s.energyFull {
+            now.append(InfoRow(label: "Time to full", value: hm(max(0, f - e) / s.watts)))
         }
-        if let c = s.cycles { lines.append("\(c) charge cycles") }
-        if let v = s.volts { lines.append(String(format: "%.2f V", v)) }
-        if let l = s.chargeLimit, l < 100 { lines.append("Charges to \(l)%") }
-        if s.watts < -0.5, let now = s.energyNow {
-            lines.append("About \(hm(now / -s.watts)) left at this rate")
-        } else if s.watts > 0.5, let now = s.energyNow, let full = s.energyFull {
-            lines.append("About \(hm(max(0, full - now) / s.watts)) to full")
+        if abs(s.watts) > 0.05 { now.append(InfoRow(label: s.watts > 0 ? "Charging at" : "Draining at", value: w(abs(s.watts)))) }
+        var health: [InfoRow] = []
+        if let f = s.energyFull, let d = s.energyDesign, d > 0 {
+            health.append(InfoRow(label: "Health", value: String(format: "%.0f%%", 100 * f / d)))
+            health.append(InfoRow(label: "Holds", value: String(format: "%.1f Wh", f)))
+            health.append(InfoRow(label: "When new", value: String(format: "%.1f Wh", d), indent: true))
         }
-        if s.onAC && s.status == "Not charging" { lines.append("Plugged in and held where it is (ThinkPad waits until it drops a little before charging)") }
-        return lines.joined(separator: "\n")
+        if let c = s.cycles { health.append(InfoRow(label: "Charge cycles", value: "\(c)")) }
+        if let v = s.volts { health.append(InfoRow(label: "Voltage", value: String(format: "%.2f V", v))) }
+        if let l = s.chargeLimit { health.append(InfoRow(label: "Charges to", value: "\(l)%")) }
+        let note = s.onAC && s.status == "Not charging"
+            ? "Plugged in and holding: the ThinkPad waits until the charge drops a little before topping it up." : nil
+        return .table(title: "Battery", symbol: "battery.100percent", sections: [
+            InfoSection(title: "Now", rows: now, note: note), InfoSection(title: "Battery health", rows: health)])
     }
 
-    private func powerHelp(_ s: LaptopSensors, _ d: (watts: Double, measured: Bool)) -> String {
-        var lines: [String] = []
+    private func powerCard(_ s: LaptopSensors, _ d: (watts: Double, measured: Bool)) -> HoverContent {
+        var rows: [InfoRow] = []
         let chip = s.apuWatts
-        if d.measured {
-            lines.append(String(format: "Laptop using %.1f W, measured from the battery", d.watts))
-            if let chip {
-                lines.append(String(format: "  CPU + GPU chip  %.1f W", chip))
-                lines.append(String(format: "  Rest of the laptop (screen, SSD, Wi-Fi, RAM…)  %.1f W", max(0, d.watts - chip)))
+        if let chip { rows.append(InfoRow(label: "CPU + GPU chip", value: w(chip), color: .orange)) }
+        let rest = d.measured ? max(0, d.watts - (chip ?? 0)) : laptopRestWatts()
+        rows.append(InfoRow(label: "Rest of laptop", value: (d.measured ? "" : "≈") + w(rest), color: .blue))
+        rows.append(InfoRow(label: "Laptop total", value: (d.measured ? "" : "≈") + w(d.watts), total: true))
+        var sections = [InfoSection(title: "Using", rows: rows)]
+        let restNote = "Rest of laptop: screen, SSD, Wi-Fi, RAM and the rest of the board."
+        if !d.measured {
+            // Only worth a section when some of the charger's power is going into the battery.
+            if s.watts > 0.05 {
+                sections.append(InfoSection(title: "Charger", rows: [
+                    InfoRow(label: "Laptop", value: "≈" + w(d.watts)),
+                    InfoRow(label: "Charging the battery", value: w(s.watts), color: .green),
+                    InfoRow(label: "From the charger", value: "≈" + w(d.watts + s.watts), total: true)]))
             }
-        } else {
-            let rest = laptopRestWatts()
             let learned = UserDefaults.standard.double(forKey: "laptopRestWattsAt")
-            lines.append(String(format: "Laptop using about %.1f W", d.watts))
-            if let chip { lines.append(String(format: "  CPU + GPU chip  %.1f W (measured)", chip)) }
-            lines.append(String(format: "  Rest of the laptop (screen, SSD, Wi-Fi, RAM…)  ≈%.1f W ", rest)
-                         + (learned > 0 ? "(learned on battery, last \(Date(timeIntervalSince1970: learned).formatted(.dateTime.month(.abbreviated).day().hour().minute())))"
-                                        : "(a guess until it has run on battery)"))
-            if s.watts > 0.1 { lines.append(String(format: "  Charging the battery  %.1f W", s.watts)) }
-            lines.append(String(format: "From the charger ≈%.1f W", d.watts + max(0, s.watts)))
-            lines.append("Plugged in, there's no meter for the whole laptop, only for the chip.")
+            sections[sections.count - 1].note = restNote + " Plugged in, only the chip has a power meter, so the rest is "
+                + (learned > 0 ? "learned from the battery while it's unplugged (last \(Date(timeIntervalSince1970: learned).formatted(.dateTime.month(.abbreviated).day().hour().minute())))."
+                               : "a 4 W guess until it has run on battery.")
+        } else {
+            sections[0].note = restNote + " Measured from the battery, which powers the whole laptop while it's unplugged."
         }
-        return lines.joined(separator: "\n")
+        return .table(title: "Power", symbol: "bolt", sections: sections)
     }
 
-    private func gpuHelp(_ s: LaptopSensors) -> String {
-        var lines = [String(format: "GPU (Radeon 660M, built into the CPU chip) %.0f%% busy", s.gpuBusy ?? 0)]
+    private func tempCard(_ s: LaptopSensors) -> HoverContent {
+        let rows = s.temps.map { InfoRow(label: $0.name, value: String(format: "%.0f °C", $0.c), color: tempColor($0.c)) }
+        return .table(title: "Temperatures", symbol: "thermometer.medium", sections: [
+            InfoSection(rows: rows, note: "CPU (Tctl) is the chip's own sensor; orange from 75 °C, red from 90 °C.")])
+    }
+
+    private func fanCard(_ s: LaptopSensors, _ rpm: Int) -> HoverContent {
+        let max = laptopFanMaxRPM()
+        return .table(title: "Fan", symbol: "fan", sections: [InfoSection(rows: [
+            InfoRow(label: "Speed", value: "\(rpm) RPM"),
+            InfoRow(label: "Of fastest seen", value: String(format: "%.0f%%", fanPct(rpm))),
+            InfoRow(label: "Fastest seen", value: "\(max) RPM", indent: true),
+            InfoRow(label: "Mode", value: s.fanLevel ?? "?"),
+        ], note: max == 4500 ? "4500 RPM is a guess until the fan has run faster." : nil)])
+    }
+
+    private func gpuCard(_ s: LaptopSensors) -> HoverContent {
+        var rows = [InfoRow(label: "Load", value: String(format: "%.0f%%", s.gpuBusy ?? 0))]
         if let u = s.vramUsed, let t = s.vramTotal, t > 0 {
-            lines.append(String(format: "Video memory %.2f of %.1f GB (taken from RAM)", u / 1e9, t / 1e9))
+            rows.append(InfoRow(label: "Video memory", value: String(format: "%.2f of %.1f GB", u / 1e9, t / 1e9)))
         }
-        if let mhz = s.gpuMHz { lines.append(String(format: "Clock %.0f MHz", mhz)) }
-        if let t = s.gpuTemp { lines.append(String(format: "%.0f °C", t)) }
-        if let w = s.apuWatts { lines.append(String(format: "Chip (CPU + GPU) drawing %.1f W", w)) }
-        return lines.joined(separator: "\n")
+        if let m = s.gpuMHz { rows.append(InfoRow(label: "Clock", value: String(format: "%.0f MHz", m))) }
+        if let t = s.gpuTemp { rows.append(InfoRow(label: "Temperature", value: String(format: "%.0f °C", t), color: tempColor(t))) }
+        if let a = s.apuWatts { rows.append(InfoRow(label: "Chip power (CPU + GPU)", value: w(a))) }
+        return .table(title: "GPU · Radeon 660M", symbol: "cpu", sections: [
+            InfoSection(rows: rows, note: "Built into the CPU chip; its video memory is taken from RAM.")])
     }
 
     private func hm(_ hours: Double) -> String {
@@ -716,27 +838,30 @@ struct LaptopSensorsRow: View {
     }
 }
 
-/// Harrison's laptop's top 5 programs by CPU (over the last 10 s) and by memory, like iStat's process lists.
+/// Harrison's laptop's top programs by CPU (last 10 s, % of the whole laptop, so they add up to its total) and by
+/// memory, like iStat's process lists. Processes with the same name are summed (×N).
 struct LaptopProcessesView: View {
     let sensors: LaptopSensors
+    let cpus: Double
 
     var body: some View {
         HStack(alignment: .top, spacing: 20 * UIScale) {
-            column("TOP CPU", sensors.topCPU.map { ($0.name, cores($0.cores) + " cores") },
+            column("TOP CPU", sensors.topCPU.map { ($0.name, $0.count, String(format: "%.1f%%", 100 * $0.cores / max(1, cpus))) },
                    empty: "measuring (needs two readings)")
-            column("TOP MEMORY", (sensors.memory?.top ?? []).map { ($0.name, gb($0.bytes)) }, empty: "—")
+            column("TOP MEMORY", (sensors.memory?.top ?? []).map { ($0.name, $0.count, gb($0.bytes)) }, empty: "—")
         }
     }
 
-    private func column(_ title: String, _ rows: [(String, String)], empty: String) -> some View {
+    private func column(_ title: String, _ rows: [(String, Int, String)], empty: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.s(10, .bold)).foregroundStyle(.orange)
             if rows.isEmpty { Text(empty).font(.s(11)).foregroundStyle(.tertiary) }
             ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
-                HStack {
+                HStack(spacing: 4) {
                     Text(r.0).font(.s(11)).lineLimit(1)
+                    if r.1 > 1 { Text("×\(r.1)").font(.s(10).monospacedDigit()).foregroundStyle(.tertiary) }
                     Spacer(minLength: 8)
-                    Text(r.1).font(.s(11).monospacedDigit()).foregroundStyle(.secondary)
+                    Text(r.2).font(.s(11).monospacedDigit()).foregroundStyle(.secondary)
                 }
             }
         }
