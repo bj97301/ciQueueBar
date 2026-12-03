@@ -208,6 +208,7 @@ struct BucketSection: View {
 
     var body: some View {
         let groupCPU = store.cpu(for: group.runners)
+        let colors = runnerColors(group.runners.map(\.name))
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 Label(group.bucket.rawValue, systemImage: group.bucket.symbol).font(.s(13, .bold))
@@ -235,19 +236,26 @@ struct BucketSection: View {
                 if group.bucket == .harrison {
                     // One chart for the laptop: each runner's cores, with everything else Harrison runs stacked on top
                     // (whole-laptop CPU minus the runners).
-                    let other = store.history.laptopCPU(runners: names, period: store.period).filter { $0.label == "Other use" }
+                    let whole = store.history.laptopCPU(runners: names, period: store.period)
+                    let skip = laptopDropouts(whole, online: store.laptop != nil)
+                    let other = whole.filter { $0.label == "Other use" && !skip.contains($0.date) }
                     StackedCPUChart(id: "cpu-\(group.bucket.key)", title: "Laptop CPU cores, per runner and other use",
-                                    points: store.history.runnerCPU(runners: names, period: store.period) + other,
-                                    period: store.period, store: store, cap: store.laptop?.cpus ?? laptopCoreCount)
+                                    points: store.history.runnerCPU(runners: names, period: store.period)
+                                        .filter { !skip.contains($0.date) } + other,
+                                    period: store.period, store: store, cap: store.laptop?.cpus ?? laptopCoreCount,
+                                    runnerColor: colors)
                 } else {
                     StackedCPUChart(id: "cpu-\(group.bucket.key)", title: "CPU cores per runner",
                                     points: store.history.runnerCPU(runners: names, period: store.period),
-                                    period: store.period, store: store, cap: hostCoreCount)
+                                    period: store.period, store: store, cap: hostCoreCount, runnerColor: colors)
                 }
             }
-            if !group.runners.isEmpty { RunnerStrip(runners: group.runners, cpu: store.cpu) }
+            if !group.runners.isEmpty { RunnerStrip(runners: group.runners, cpu: store.cpu, colors: colors) }
             ForEach(group.queued) { JobRow(job: $0, cpu: nil, store: store) }
-            ForEach(group.running) { JobRow(job: $0, cpu: $0.runnerName.flatMap { store.cpu[$0] }, store: store) }
+            ForEach(group.running) {
+                JobRow(job: $0, cpu: $0.runnerName.flatMap { store.cpu[$0] }, store: store,
+                       runnerColor: $0.runnerName.flatMap { colors[$0] })
+            }
             if group.queued.isEmpty && group.running.isEmpty {
                 Text("Idle").font(.s(11)).foregroundStyle(.secondary)
             }
@@ -261,6 +269,8 @@ struct BucketSection: View {
 struct RunnerStrip: View {
     let runners: [Runner]
     let cpu: [String: Double]
+    /// Each runner's chart colour (runnerColors).
+    var colors: [String: Color] = [:]
 
     var body: some View {
         let online = runners.filter(\.online)
@@ -271,7 +281,14 @@ struct RunnerStrip: View {
             FlowLayout(spacing: 4) {
                 ForEach(runners) { r in
                     HStack(spacing: 3) {
-                        Circle().fill(r.online ? (r.busy ? Color.blue : Color.green) : Color.gray).frame(width: 6 * UIScale, height: 6 * UIScale)
+                        // The runner's chart colour: filled while busy, a ring while idle, grey when offline.
+                        let c = colors[r.name] ?? .blue
+                        Group {
+                            if !r.online { Circle().fill(Color.gray) }
+                            else if r.busy { Circle().fill(c) }
+                            else { Circle().strokeBorder(c, lineWidth: 1.5) }
+                        }
+                        .frame(width: 7 * UIScale, height: 7 * UIScale)
                         Text(r.name).font(.s(10).monospaced())
                         if let c = cpu[r.name], c >= 0.05 {
                             Text(cores(c)).font(.s(10, .semibold).monospacedDigit()).foregroundStyle(.green)
@@ -289,11 +306,13 @@ struct JobRow: View {
     let job: Job
     let cpu: Double?
     @ObservedObject var store: Store
+    /// The chart colour of the runner it's on (running jobs), so a job matches its runner's band in the chart.
+    var runnerColor: Color? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
                 Image(systemName: job.isRunning ? "play.circle.fill" : "hourglass.circle.fill")
-                    .foregroundStyle(job.isRunning ? Color.blue : Color.orange)
+                    .foregroundStyle(job.isRunning ? (runnerColor ?? Color.blue) : Color.orange)
                     .font(.s(15))
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline) {
@@ -316,7 +335,7 @@ struct JobRow: View {
                         HStack(spacing: 6) {
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Color.primary.opacity(0.12))
-                                Capsule().fill(Color.blue)
+                                Capsule().fill(runnerColor ?? Color.blue)
                                     .frame(width: 90 * UIScale * CGFloat(p.done) / CGFloat(max(p.total, 1)))
                             }
                             .frame(width: 90 * UIScale, height: 4 * UIScale)
@@ -371,6 +390,24 @@ struct T3Button: View {
         .onTapGesture { NSWorkspace.shared.open(link.url) }
         .help("Open this T3 Code thread")
     }
+}
+
+/// Time slices where a laptop reading was missed (its ssh check timed out, usually under heavy load) rather than the
+/// laptop being away: runs of at most two unanswered slices with an answered one on both sides, or at the end while the
+/// laptop answers now. They're left out of the chart instead of drawn as zero; longer gaps (asleep, off) stay empty.
+func laptopDropouts(_ points: [RunnerCPUPoint], online: Bool) -> Set<Date> {
+    let slices = points.filter { $0.label == "CI jobs" }.sorted { $0.date < $1.date }
+    var out = Set<Date>()
+    var i = 0
+    while i < slices.count {
+        guard slices[i].detail != nil else { i += 1; continue }
+        var j = i
+        while j < slices.count, slices[j].detail != nil { j += 1 }
+        let before = i > 0, after = j < slices.count
+        if j - i <= 2 && before && (after || online) { slices[i..<j].forEach { out.insert($0.date) } }
+        i = j
+    }
+    return out
 }
 
 /// Width of one section column.

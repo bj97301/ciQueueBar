@@ -108,6 +108,13 @@ struct HoverInfo {
     let content: HoverContent
 }
 
+/// Each runner's colour, fixed by its place among its group's runners in name order (1 blue, 2 green, 3 orange…), so
+/// the per-runner chart, the runner pills and the jobs on that runner always match.
+func runnerColors(_ names: [String]) -> [String: Color] {
+    let sorted = names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    return Dictionary(uniqueKeysWithValues: sorted.enumerated().map { ($1, seriesPalette[$0 % seriesPalette.count]) })
+}
+
 let seriesPalette: [Color] = [.blue, .green, .orange, .purple, .pink, .teal, .yellow, .red, .mint, .indigo, .brown, .cyan]
 
 func axisFormat(_ period: Period) -> Date.FormatStyle {
@@ -425,10 +432,13 @@ struct StackedCPUChart: View {
     /// "cores", or "%" for a percentage series such as GPU load.
     let unit: String
 
+    /// Fixed colours per series' runner (see runnerColors), so a runner matches its jobs and pill; else by order.
+    let runnerColor: [String: Color]
+
     init(id: String, title: String, points: [RunnerCPUPoint], period: Period, store: Store, cap: Double = hostCoreCount,
-         unit: String = "cores") {
+         unit: String = "cores", runnerColor: [String: Color] = [:]) {
         self.id = id; self.title = title; self.points = capToHost(points, cap: cap); self.period = period; self.store = store
-        self.cap = cap; self.unit = unit
+        self.cap = cap; self.unit = unit; self.runnerColor = runnerColor
     }
 
     private func fmt(_ v: Double) -> String { unit == "%" ? String(format: "%.0f%%", v) : cores(v) }
@@ -441,7 +451,9 @@ struct StackedCPUChart: View {
 
     private var labels: [String] { points.map(\.label).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } } }
     private func color(_ label: String) -> Color {
-        label == "other" || label == "Other use" ? .gray : seriesPalette[(labels.firstIndex(of: label) ?? 0) % seriesPalette.count]
+        if label == "other" || label == "Other use" { return .gray }
+        if let r = points.first(where: { $0.label == label })?.runner, let c = runnerColor[r] { return c }
+        return seriesPalette[(labels.firstIndex(of: label) ?? 0) % seriesPalette.count]
     }
 
     var body: some View {
