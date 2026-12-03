@@ -15,6 +15,11 @@ struct Sample: Codable {
     var h: Double? = nil
     /// Harrison's laptop: mean GPU load (%) since the previous sample; absent when unreachable.
     var g: Double? = nil
+    /// Harrison's laptop, means since the previous sample: battery %, power used (W), CPU temperature (°C), fan %.
+    var lb: Double? = nil
+    var lw: Double? = nil
+    var lt: Double? = nil
+    var lf: Double? = nil
 }
 
 struct JobCPU: Codable {
@@ -208,6 +213,21 @@ final class HistoryStore {
             out.append(RunnerCPUPoint(date: d, runner: "Harrison's other use", label: "Other use", cores: max(0, t - c)))
         }
         return out
+    }
+
+    /// One laptop reading (battery, power, temperature, fan or GPU) averaged per bin, for bins that have it.
+    func laptopSeries(_ key: KeyPath<Sample, Double?>, period: Period, count: Int = 90, now: Date = Date()) -> [(date: Date, value: Double)] {
+        let end = now.timeIntervalSince1970, start = end - period.seconds
+        let width = period.seconds / Double(count)
+        var sum = [Double](repeating: 0, count: count), n = [Int](repeating: 0, count: count)
+        for s in samples where s.t >= start && s.t <= end {
+            guard let v = s[keyPath: key] else { continue }
+            let i = min(count - 1, Int((s.t - start) / width))
+            sum[i] += v; n[i] += 1
+        }
+        return (0..<count).filter { n[$0] > 0 }.map {
+            (Date(timeIntervalSince1970: start + (Double($0) + 0.5) * width), sum[$0] / Double(n[$0]))
+        }
     }
 
     /// Harrison's laptop's GPU load (%) per bin, for bins where the laptop answered.

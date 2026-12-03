@@ -24,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Laptop GPU load (%) accumulated between history records.
     private var gpuSum = 0.0
     private var gpuCount = 0
+    /// Laptop readouts (battery, power, temperature, fan) accumulated between history records: sum and count.
+    private var readoutSums: [String: (sum: Double, n: Int)] = [:]
     /// Last 30 laptop samples: CI cores and total busy cores; nil when it didn't answer.
     private var laptopTrail: [(ci: Double, total: Double)?] = []
     private var escMonitor: Any?
@@ -176,6 +178,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.store.laptop = laptop
                 self.store.laptopSensors = sensors
                 if let g = sensors?.gpuBusy { self.gpuSum += g; self.gpuCount += 1 }
+                if let s = sensors {
+                    let readings: [(String, Double?)] = [
+                        ("lb", Double(s.battery)), ("lw", laptopDrawWatts(s)?.watts), ("lt", s.tempC),
+                        ("lf", s.fanRPM.map { min(100, 100 * Double($0) / Double(laptopFanMaxRPM())) })]
+                    for (k, v) in readings {
+                        guard let v else { continue }
+                        self.readoutSums[k, default: (0, 0)].sum += v
+                        self.readoutSums[k, default: (0, 0)].n += 1
+                    }
+                }
                 if let s = sensors { learnLaptopRestWatts(s) }
                 if let rpm = sensors?.fanRPM, rpm > self.fanMaxRPM {
                     self.fanMaxRPM = rpm
@@ -234,8 +246,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         laptopSum = 0; laptopCount = 0
         let gpu = gpuCount > 0 ? gpuSum / Double(gpuCount) : nil
         gpuSum = 0; gpuCount = 0
-        store.history.append(Sample(t: Date().timeIntervalSince1970, b: b, c: mean.filter { $0.value >= 0.05 }, j: refs, u: usage,
-                                    h: laptop, g: gpu))
+        var sample = Sample(t: Date().timeIntervalSince1970, b: b, c: mean.filter { $0.value >= 0.05 }, j: refs, u: usage,
+                            h: laptop, g: gpu)
+        let avg = readoutSums.compactMapValues { $0.n > 0 ? $0.sum / Double($0.n) : nil }
+        sample.lb = avg["lb"]; sample.lw = avg["lw"]; sample.lt = avg["lt"]; sample.lf = avg["lf"]
+        readoutSums = [:]
+        store.history.append(sample)
         store.historyVersion += 1
     }
 

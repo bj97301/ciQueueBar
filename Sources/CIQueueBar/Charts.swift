@@ -17,7 +17,7 @@ enum HoverContent {
     /// Any series chart: one row per series.
     case rows(title: String, rows: [HoverRow], footer: String?)
     /// A readout's detail (battery, power, temperature…): a title, then sections of label / value rows.
-    case table(title: String, symbol: String, sections: [InfoSection])
+    case table(title: String, symbol: String, sections: [InfoSection], chart: ReadoutChart? = nil)
 }
 
 extension HoverContent {
@@ -51,16 +51,15 @@ extension View {
                 let hover = store.hover
                 switch phase {
                 case .active(let p):
-                    let point = CGPoint(x: origin.x + p.x, y: origin.y + p.y)
-                    if let cur = hover.info, cur.chart == id {
-                        if abs(cur.point.x - point.x) + abs(cur.point.y - point.y) >= 2 {
-                            hover.info = HoverInfo(chart: id, date: cur.date, showDay: false, point: point, content: cur.content)
-                        }
-                        return
-                    }
-                    hover.info = HoverInfo(chart: id, date: Date(), showDay: false, point: point, content: content())
+                    hover.sourceHovered = true
+                    // The card stays where it opened, so the pointer can move onto it.
+                    if hover.info?.chart == id { return }
+                    hover.cardHovered = false
+                    hover.info = HoverInfo(chart: id, date: Date(), showDay: false,
+                                           point: CGPoint(x: origin.x + p.x, y: origin.y + p.y), content: content())
                 case .ended:
-                    if hover.info?.chart == id { hover.info = nil }
+                    hover.sourceHovered = false
+                    hover.hideSoon(id)
                 }
             }
             .onAppear {
@@ -75,6 +74,29 @@ extension View {
 
 final class HoverModel: ObservableObject {
     @Published var info: HoverInfo?
+    /// Range of the charts in readout cards (battery, power…), chosen with the card's own buttons.
+    @Published var readoutPeriod: Period = .h1
+    /// The pointer is over the readout that opened the card, or over the card itself. A readout card stays open while
+    /// either is true, so the pointer can move onto the card and use its range buttons.
+    var sourceHovered = false
+    var cardHovered = false
+
+    /// Closes the card `id` shortly after the pointer has left both the readout and the card.
+    func hideSoon(_ id: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, !self.sourceHovered, !self.cardHovered, self.info?.chart == id else { return }
+            self.info = nil
+        }
+    }
+}
+
+/// A chart of one laptop reading over time, shown in its readout card.
+struct ReadoutChart {
+    let color: Color
+    /// Top of the y axis; nil scales to the data.
+    let cap: Double?
+    let format: (Double) -> String
+    let series: (Period) -> [(date: Date, value: Double)]
 }
 
 struct HoverInfo {
@@ -199,6 +221,8 @@ func nearestDate(_ dates: [Date], _ d: Date) -> Date? {
 
 struct HoverCard: View {
     let info: HoverInfo
+    /// For readout cards' range buttons.
+    var model: HoverModel? = nil
     private let maxJobs = 12
 
     var body: some View {
@@ -207,8 +231,9 @@ struct HoverCard: View {
             case .queue(let bin, let bucket):
                 header(bucket.rawValue)
                 queue(bin)
-            case .table(let title, let symbol, let sections):
+            case .table(let title, let symbol, let sections, let chart):
                 table(title, symbol, sections)
+                if let chart, let model { ReadoutChartView(chart: chart, model: model).padding(.top, 6) }
             case .rows(let title, let rows, let footer):
                 header(title)
                 if rows.isEmpty { Text("Nothing").foregroundStyle(.secondary) }
@@ -764,7 +789,8 @@ struct LaptopSensorsRow: View {
         let note = s.onAC && s.status == "Not charging"
             ? "Plugged in and holding: the ThinkPad waits until the charge drops a little before topping it up." : nil
         return .table(title: "Battery", symbol: "battery.100percent", sections: [
-            InfoSection(title: "Now", rows: now, note: note), InfoSection(title: "Battery health", rows: health)])
+            InfoSection(title: "Now", rows: now, note: note), InfoSection(title: "Battery health", rows: health)],
+                      chart: readout(\.lb, .green, cap: 100) { String(format: "%.0f%%", $0) })
     }
 
     /// Two views of the same power: what the laptop uses (chip + rest), and where it comes from (wall, battery),
@@ -803,13 +829,15 @@ struct LaptopSensorsRow: View {
                                 : "a 4 W guess until it has run on battery."))
         return .table(title: "Power", symbol: "bolt", sections: [
             InfoSection(title: "Laptop is using", rows: using, note: usingNote),
-            InfoSection(title: "Coming from", rows: source, note: sourceNote)])
+            InfoSection(title: "Coming from", rows: source, note: sourceNote)],
+                      chart: readout(\.lw, .yellow, cap: nil) { String(format: "%.0f W", $0) })
     }
 
     private func tempCard(_ s: LaptopSensors) -> HoverContent {
         let rows = s.temps.map { InfoRow(label: $0.name, value: String(format: "%.0f °C", $0.c), color: tempColor($0.c)) }
         return .table(title: "Temperatures", symbol: "thermometer.medium", sections: [
-            InfoSection(rows: rows, note: "CPU (Tctl) is the chip's own sensor; orange from 75 °C, red from 90 °C.")])
+            InfoSection(rows: rows, note: "CPU (Tctl) is the chip's own sensor; orange from 75 °C, red from 90 °C.")],
+                      chart: readout(\.lt, .orange, cap: 100) { String(format: "%.0f °C", $0) })
     }
 
     private func fanCard(_ s: LaptopSensors, _ rpm: Int) -> HoverContent {
@@ -819,7 +847,8 @@ struct LaptopSensorsRow: View {
             InfoRow(label: "Of fastest seen", value: String(format: "%.0f%%", fanPct(rpm))),
             InfoRow(label: "Fastest seen", value: "\(max) RPM", indent: true),
             InfoRow(label: "Mode", value: s.fanLevel ?? "?"),
-        ], note: max == 4500 ? "4500 RPM is a guess until the fan has run faster." : nil)])
+        ], note: max == 4500 ? "4500 RPM is a guess until the fan has run faster." : nil)],
+                      chart: readout(\.lf, .teal, cap: 100) { String(format: "%.0f%%", $0) })
     }
 
     private func gpuCard(_ s: LaptopSensors) -> HoverContent {
@@ -831,7 +860,15 @@ struct LaptopSensorsRow: View {
         if let t = s.gpuTemp { rows.append(InfoRow(label: "Temperature", value: String(format: "%.0f °C", t), color: tempColor(t))) }
         if let a = s.apuWatts { rows.append(InfoRow(label: "Chip power (CPU + GPU)", value: w(a))) }
         return .table(title: "GPU · Radeon 660M", symbol: "cpu", sections: [
-            InfoSection(rows: rows, note: "Built into the CPU chip; its video memory is taken from RAM.")])
+            InfoSection(rows: rows, note: "Built into the CPU chip; its video memory is taken from RAM.")],
+                      chart: readout(\.g, .purple, cap: 100) { String(format: "%.0f%%", $0) })
+    }
+
+    /// The history chart for one reading (recorded with each history sample).
+    private func readout(_ key: KeyPath<Sample, Double?>, _ color: Color, cap: Double?,
+                         format: @escaping (Double) -> String) -> ReadoutChart {
+        let history = store.history
+        return ReadoutChart(color: color, cap: cap, format: format) { history.laptopSeries(key, period: $0) }
     }
 
     private func hm(_ hours: Double) -> String {
@@ -897,5 +934,72 @@ struct LaptopGPUChart: View {
             StackedCPUChart(id: "gpu-laptop", title: "Laptop GPU load", points: points, period: store.period,
                             store: store, cap: 100, unit: "%")
         }
+    }
+}
+
+/// A readout card's chart: range buttons, then the reading over that range with low / average / peak.
+struct ReadoutChartView: View {
+    let chart: ReadoutChart
+    @ObservedObject var model: HoverModel
+
+    var body: some View {
+        let period = model.readoutPeriod
+        let points = chart.series(period)
+        let values = points.map(\.value)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 2) {
+                Text("HISTORY").font(.s(9, .bold)).foregroundStyle(.orange)
+                Spacer()
+                ForEach(Period.allCases) { p in
+                    let on = p == period
+                    Button { model.readoutPeriod = p } label: {
+                        Text(p.rawValue).font(.s(9, on ? .bold : .regular))
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(RoundedRectangle(cornerRadius: 3).fill(on ? Color.accentColor.opacity(0.85) : .clear))
+                            .foregroundStyle(on ? Color.white : Color.secondary)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                }
+            }
+            if points.count < 2 {
+                Text("Collecting (one point per minute; recorded since Dec 3)").font(.s(9)).foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, minHeight: 60)
+            } else {
+                let top = chart.cap ?? max(1, (values.max() ?? 1) * 1.15)
+                Chart(points, id: \.date) { p in
+                    AreaMark(x: .value("Time", p.date), y: .value("Value", p.value))
+                        .foregroundStyle(chart.color.opacity(0.35).gradient)
+                        .interpolationMethod(.monotone)
+                    LineMark(x: .value("Time", p.date), y: .value("Value", p.value))
+                        .foregroundStyle(chart.color)
+                        .interpolationMethod(.monotone)
+                }
+                .chartYScale(domain: 0...top)
+                .chartXScale(domain: Date().addingTimeInterval(-period.seconds)...Date())
+                .chartXAxis { timeAxis(period, end: Date()) }
+                .chartYAxis {
+                    AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { v in
+                        AxisGridLine()
+                        AxisValueLabel { if let d = v.as(Double.self) { Text(chart.format(d)).font(.s(9)) } }
+                    }
+                }
+                .frame(height: 80 * UIScale)
+                HStack(spacing: 10) {
+                    stat("Low", values.min() ?? 0)
+                    stat("Avg", values.reduce(0, +) / Double(values.count))
+                    stat("Peak", values.max() ?? 0)
+                }
+            }
+        }
+    }
+
+    private func stat(_ label: String, _ v: Double) -> some View {
+        HStack(spacing: 3) {
+            Text(label).foregroundStyle(.secondary)
+            Text(chart.format(v)).monospacedDigit().fontWeight(.semibold)
+        }
+        .font(.s(9))
     }
 }

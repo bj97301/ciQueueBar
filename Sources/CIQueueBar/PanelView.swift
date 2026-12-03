@@ -453,12 +453,18 @@ struct HoverOverlay: View {
                 let w: CGFloat = (h.content.isTable ? 270 : 360) * UIScale
                 let x = h.point.x + w + 16 > root.size.width ? max(4, h.point.x - w - 12) : h.point.x + 14
                 let y = min(max(4, h.point.y + 12), max(4, root.size.height - cardHeight - 4))
-                HoverCard(info: h)
+                HoverCard(info: h, model: model)
                     .frame(width: w, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .background(GeometryReader { Color.clear.preference(key: CardHeightKey.self, value: $0.size.height) })
+                    // Readout cards take the pointer (their range buttons); chart cards follow it and let it through.
+                    .onHover { inside in
+                        guard h.content.isTable else { return }
+                        model.cardHovered = inside
+                        if !inside { model.hideSoon(h.chart) }
+                    }
                     .offset(x: x, y: y)
-                    .allowsHitTesting(false)
+                    .allowsHitTesting(h.content.isTable)
             }
         }
         .onPreferenceChange(CardHeightKey.self) { cardHeight = $0 }
