@@ -217,7 +217,6 @@ struct BucketSection: View {
                 LaptopSensorsRow(sensors: s, store: store)
                 if let m = s.memory { LaptopMemoryView(memory: m) }
                 LaptopProcessesView(sensors: s, cpus: store.laptop?.cpus ?? laptopCoreCount)
-                LaptopGPUChart(store: store)
             }
             if !group.runners.isEmpty {
                 StackedCPUChart(id: "cpu-\(group.bucket.key)", title: "CPU cores per runner",

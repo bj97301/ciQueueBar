@@ -922,20 +922,6 @@ struct LaptopProcessesView: View {
     }
 }
 
-/// Harrison's laptop's GPU load over the period.
-struct LaptopGPUChart: View {
-    @ObservedObject var store: Store
-
-    var body: some View {
-        let points = store.history.laptopGPU(period: store.period)
-        if points.isEmpty {
-            Text("Laptop GPU load: collecting (one point per minute)").font(.s(10)).foregroundStyle(.tertiary)
-        } else {
-            StackedCPUChart(id: "gpu-laptop", title: "Laptop GPU load", points: points, period: store.period,
-                            store: store, cap: 100, unit: "%")
-        }
-    }
-}
 
 /// A readout card's chart: range buttons, then the reading over that range with low / average / peak.
 struct ReadoutChartView: View {
