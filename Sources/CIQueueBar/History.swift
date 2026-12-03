@@ -13,6 +13,8 @@ struct Sample: Codable {
     /// Harrison's laptop: mean cores busy on the whole machine (CI or not) since the previous sample;
     /// absent when it was unreachable (off, asleep) or on older samples.
     var h: Double? = nil
+    /// Harrison's laptop: mean GPU load (%) since the previous sample; absent when unreachable.
+    var g: Double? = nil
 }
 
 struct JobCPU: Codable {
@@ -206,6 +208,29 @@ final class HistoryStore {
             out.append(RunnerCPUPoint(date: d, runner: "Harrison's other use", label: "Other use", cores: max(0, t - c)))
         }
         return out
+    }
+
+    /// Harrison's laptop's GPU load (%) per bin, for bins where the laptop answered.
+    func laptopGPU(period: Period, count: Int = 120, now: Date = Date()) -> [RunnerCPUPoint] {
+        let end = now.timeIntervalSince1970, start = end - period.seconds
+        let width = period.seconds / Double(count)
+        var n = [Int](repeating: 0, count: count), reads = n
+        var sum = [Double](repeating: 0, count: count)
+        var seen = false
+        for s in samples where s.t >= start && s.t <= end {
+            let i = min(count - 1, Int((s.t - start) / width))
+            n[i] += 1
+            guard let g = s.g else { continue }
+            seen = true
+            reads[i] += 1
+            sum[i] += g
+        }
+        guard seen else { return [] }
+        return (0..<count).filter { n[$0] > 0 }.map { i in
+            RunnerCPUPoint(date: Date(timeIntervalSince1970: start + (Double(i) + 0.5) * width), runner: "GPU load",
+                           label: "GPU load", cores: reads[i] > 0 ? sum[i] / Double(reads[i]) : 0,
+                           detail: reads[i] == 0 ? "laptop unreachable (off or asleep)" : nil)
+        }
     }
 
     /// When the laptop last answered, for the "offline" label.

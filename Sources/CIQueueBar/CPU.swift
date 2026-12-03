@@ -17,6 +17,27 @@ struct LaptopSensors: Sendable {
     var tempC: Double?
     var fanRPM: Int?
     var memory: LaptopMemory?
+    /// Battery detail: charge cycles, energy now / full / when new (Wh), volts, charge limit (%).
+    var cycles: Int?
+    var energyNow: Double?
+    var energyFull: Double?
+    var energyDesign: Double?
+    var volts: Double?
+    var chargeLimit: Int?
+    /// ThinkPad fan mode ("auto", "full-speed", 0-7).
+    var fanLevel: String?
+    /// Every temperature sensor worth showing, °C: CPU (Tctl), ThinkPad CPU, GPU, SSD, RAM, motherboard (ACPI).
+    var temps: [(name: String, c: Double)] = []
+    /// GPU (Radeon 660M): load %, video memory used / total (bytes), temperature °C, clock MHz.
+    var gpuBusy: Double?
+    var vramUsed: Double?
+    var vramTotal: Double?
+    var gpuTemp: Double?
+    var gpuMHz: Double?
+    /// The whole chip's (CPU + GPU) power draw from amdgpu, W.
+    var apuWatts: Double?
+    /// Biggest programs by CPU over the last sample (cores), summed over processes with the same name.
+    var topCPU: [(name: String, cores: Double)] = []
 }
 
 /// Harrison's laptop's memory from /proc/meminfo, /proc/pressure/memory and ps, in bytes.
@@ -167,14 +188,24 @@ final class CPUSampler: @unchecked Sendable {
     private func linuxRunners(_ host: [String], isLaptop: Bool) -> [String: Double] {
         // The laptop also reports its total CPU (/proc/stat), core count and sensors in the same ssh call. hwmon numbers
         // change between boots, so the CPU sensor (k10temp) and the fan (thinkpad) are found by name.
-        let sensors = "b=/sys/class/power_supply; echo \"sensors=$(cat $b/BAT0/capacity) $(cat $b/AC*/online | head -1) "
+        let sensorProbe = "b=/sys/class/power_supply; echo \"sensors=$(cat $b/BAT0/capacity) $(cat $b/AC*/online | head -1) "
             + "$(cat $b/BAT0/power_now) $(cat $b/BAT0/status | tr ' ' _)\"; "
+            + "echo \"batx=$(cat $b/BAT0/cycle_count) $(cat $b/BAT0/energy_now) $(cat $b/BAT0/energy_full) "
+            + "$(cat $b/BAT0/energy_full_design) $(cat $b/BAT0/voltage_now) $(cat $b/BAT0/charge_control_end_threshold)\"; "
             + "for h in /sys/class/hwmon/hwmon*; do case $(cat $h/name) in k10temp) echo temp=$(cat $h/temp1_input);; "
-            + "thinkpad) echo rpm=$(cat $h/fan1_input);; esac; done; "
+            + "thinkpad) echo rpm=$(cat $h/fan1_input); echo t=ThinkPad_CPU $(cat $h/temp1_input);; "
+            + "nvme) echo t=SSD $(cat $h/temp1_input);; spd5118) echo t=RAM $(cat $h/temp1_input);; "
+            + "acpitz) echo t=Motherboard $(cat $h/temp1_input);; "
+            + "amdgpu) echo \"apu=$(cat $h/power1_input 2>/dev/null) $(cat $h/temp1_input) $(cat $h/freq1_input 2>/dev/null)\";; "
+            + "esac; done; "
+            + "echo \"fanlevel=$(awk '/^level/ {print $2}' /proc/acpi/ibm/fan 2>/dev/null)\"; "
+            + "for d in /sys/class/drm/card*/device; do [ -f $d/gpu_busy_percent ] && echo \"gpu=$(cat $d/gpu_busy_percent) "
+            + "$(cat $d/mem_info_vram_used) $(cat $d/mem_info_vram_total)\" && break; done; "
+            + "cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^/pst=/'; "
             + "grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|Shmem|AnonPages|Slab|KernelStack|PageTables|SwapTotal|SwapFree):' /proc/meminfo; "
             + "echo \"psi=$(head -1 /proc/pressure/memory)\"; "
             + "ps -eo rss=,comm= | awk '{r=$1; $1=\"\"; a[substr($0,2)]+=r} END {for (k in a) print \"proc=\" a[k] \" \" k}' | sort -t= -k2 -rn | head -5; "
-        let probe = isLaptop ? "head -1 /proc/stat; echo cpus=$(nproc); " + sensors + "echo; " : ""
+        let probe = isLaptop ? "head -1 /proc/stat; echo cpus=$(nproc); " + sensorProbe + "echo; " : ""
         let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=1"]
             + host.map { ($0 as NSString).expandingTildeInPath }
             + [probe + "systemctl show -p Id -p CPUUsageNSec 'actions.runner.*'"]
@@ -190,7 +221,7 @@ final class CPUSampler: @unchecked Sendable {
             for l in block.split(separator: "\n") {
                 if l.hasPrefix("Id=") { id = String(l.dropFirst(3)) }
                 if l.hasPrefix("CPUUsageNSec=") { ns = UInt64(l.dropFirst(13)) }
-                if isLaptop, l.hasPrefix("cpu ") { updateLaptop(stat: l, block: block); laptopSensors = Self.sensors(block) }
+                if isLaptop, l.hasPrefix("cpu ") { updateLaptop(stat: l, block: block); laptopSensors = sensors(block) }
             }
             // actions.runner.<owner>.<runner-name>.service
             guard var id, let ns, id.hasPrefix("actions.runner."), id.hasSuffix(".service") else { continue }
@@ -207,10 +238,34 @@ final class CPUSampler: @unchecked Sendable {
     }
 
     /// Parses "sensors=<battery %> <AC 1|0> <µW> <status>", "temp=<m°C>" and "rpm=<n>".
-    private static func sensors(_ block: String) -> LaptopSensors? {
+    /// Previous per-process CPU ticks on the laptop (pid -> utime + stime) and when they were read.
+    private var procPrev: [Int: UInt64] = [:]
+    private var procPrevAt: Date?
+
+    /// Called with hostLock held.
+    private func sensors(_ block: String) -> LaptopSensors? {
         var temp: Double?, rpm: Int?, out: LaptopSensors?
         var kb: [String: Double] = [:], pressure = 0.0, top: [(name: String, bytes: Double)] = []
+        var batx: [Double]?, temps: [(name: String, c: Double)] = [], apu: [Double]?, gpu: [Double]?, fanLevel: String?
+        var ticks: [Int: (name: String, t: UInt64)] = [:]
         for l in block.split(separator: "\n") {
+            if l.hasPrefix("pst=") {
+                // "pid (comm) state ppid … utime stime …": comm may hold spaces, so split around its parentheses.
+                guard let open = l.firstIndex(of: "("), let close = l.lastIndex(of: ")"),
+                      let pid = Int(l[l.index(l.startIndex, offsetBy: 4)..<open].trimmingCharacters(in: .whitespaces)) else { continue }
+                let f = l[l.index(after: close)...].split(separator: " ")
+                guard f.count > 12, let u = UInt64(f[11]), let st = UInt64(f[12]) else { continue }
+                ticks[pid] = (String(l[l.index(after: open)..<close]), u + st)
+                continue
+            }
+            if l.hasPrefix("batx=") { batx = l.dropFirst(5).split(separator: " ").compactMap { Double($0) } }
+            if l.hasPrefix("t=") {
+                let f = l.dropFirst(2).split(separator: " ")
+                if f.count == 2, let v = Double(f[1]), v > 0 { temps.append((f[0].replacingOccurrences(of: "_", with: " "), v / 1000)) }
+            }
+            if l.hasPrefix("apu=") { apu = l.dropFirst(4).split(separator: " ").map { Double($0) ?? -1 } }
+            if l.hasPrefix("gpu=") { gpu = l.dropFirst(4).split(separator: " ").compactMap { Double($0) } }
+            if l.hasPrefix("fanlevel=") { fanLevel = String(l.dropFirst(9)) }
             if let colon = l.firstIndex(of: ":"), l.hasSuffix(" kB"),
                let v = Double(l[l.index(after: colon)...].dropLast(3).trimmingCharacters(in: .whitespaces)) {
                 kb[String(l[..<colon])] = v
@@ -234,6 +289,32 @@ final class CPUSampler: @unchecked Sendable {
         }
         out?.tempC = temp
         out?.fanRPM = rpm
+        out?.fanLevel = fanLevel.flatMap { $0.isEmpty ? nil : $0 }
+        if let b = batx, b.count == 6 {
+            out?.cycles = Int(b[0]); out?.energyNow = b[1] / 1e6; out?.energyFull = b[2] / 1e6
+            out?.energyDesign = b[3] / 1e6; out?.volts = b[4] / 1e6; out?.chargeLimit = Int(b[5])
+        }
+        if let a = apu, a.count == 3 {
+            out?.apuWatts = a[0] >= 0 ? a[0] / 1e6 : nil
+            out?.gpuTemp = a[1] > 0 ? a[1] / 1000 : nil
+            out?.gpuMHz = a[2] > 0 ? a[2] / 1e6 : nil
+        }
+        if let g = gpu, g.count == 3 { out?.gpuBusy = g[0]; out?.vramUsed = g[1]; out?.vramTotal = g[2] }
+        if let t = temp { temps.insert(("CPU (Tctl)", t), at: 0) }
+        if let t = out?.gpuTemp { temps.append(("GPU", t)) }
+        out?.temps = temps
+        // CPU per program since the previous sample, from each process's CPU ticks (100 per second).
+        let now = Date()
+        if let at = procPrevAt, now.timeIntervalSince(at) > 1 {
+            let dt = now.timeIntervalSince(at)
+            var byName: [String: Double] = [:]
+            for (pid, p) in ticks {
+                guard let prev = procPrev[pid], p.t >= prev else { continue }
+                byName[p.name, default: 0] += Double(p.t - prev) / 100 / dt
+            }
+            out?.topCPU = byName.filter { $0.value >= 0.01 }.sorted { $0.value > $1.value }.prefix(5).map { ($0.key, $0.value) }
+        }
+        if !ticks.isEmpty { procPrev = ticks.mapValues(\.t); procPrevAt = now }
         if let total = kb["MemTotal"], let avail = kb["MemAvailable"] {
             let b = { (k: String) in (kb[k] ?? 0) * 1024 }
             out?.memory = LaptopMemory(

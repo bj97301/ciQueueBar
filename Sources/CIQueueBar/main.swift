@@ -21,6 +21,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Laptop samples accumulated between history records (cores busy overall), like cpuSum.
     private var laptopSum = 0.0
     private var laptopCount = 0
+    /// Laptop GPU load (%) accumulated between history records.
+    private var gpuSum = 0.0
+    private var gpuCount = 0
     /// Last 30 laptop samples: CI cores and total busy cores; nil when it didn't answer.
     private var laptopTrail: [(ci: Double, total: Double)?] = []
     private var escMonitor: Any?
@@ -172,6 +175,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.cpuCount += 1
                 self.store.laptop = laptop
                 self.store.laptopSensors = sensors
+                if let g = sensors?.gpuBusy { self.gpuSum += g; self.gpuCount += 1 }
+                if let s = sensors { learnLaptopRestWatts(s) }
                 if let rpm = sensors?.fanRPM, rpm > self.fanMaxRPM {
                     self.fanMaxRPM = rpm
                     UserDefaults.standard.set(rpm, forKey: "laptopFanMaxRPM")
@@ -227,7 +232,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let laptop = laptopCount > 0 ? laptopSum / Double(laptopCount) : nil
         laptopSum = 0; laptopCount = 0
-        store.history.append(Sample(t: Date().timeIntervalSince1970, b: b, c: mean.filter { $0.value >= 0.05 }, j: refs, u: usage, h: laptop))
+        let gpu = gpuCount > 0 ? gpuSum / Double(gpuCount) : nil
+        gpuSum = 0; gpuCount = 0
+        store.history.append(Sample(t: Date().timeIntervalSince1970, b: b, c: mean.filter { $0.value >= 0.05 }, j: refs, u: usage,
+                                    h: laptop, g: gpu))
         store.historyVersion += 1
     }
 
@@ -301,8 +309,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 ?? "Harrison's laptop: unreachable (off or asleep)")
             // Battery, charge rate, CPU temperature, fan and memory: in the tooltip here, in full in the panel.
             if let s = store.laptopSensors {
-                tip += String(format: "\nBattery %d%%, %@ (%@%.1f W)%@", s.battery, s.status.lowercased(),
-                              s.watts < 0 ? "−" : "+", abs(s.watts), s.onAC ? ", plugged in" : ", on battery")
+                tip += String(format: "\nBattery %d%%, %@%@", s.battery, s.status.lowercased(), s.onAC ? ", plugged in" : ", on battery")
+                if let d = laptopDrawWatts(s) { tip += String(format: "\nUsing %@%.0f W", d.measured ? "" : "≈", d.watts) }
+                if let g = s.gpuBusy { tip += String(format: "\nGPU %.0f%%", g) }
                 if let t = s.tempC { tip += String(format: "\nCPU %.0f °C", t) }
                 if let m = s.memory {
                     tip += String(format: "\nMemory %.1f of %.1f GB used, pressure %.0f%%, swap %.1f of %.1f GB",

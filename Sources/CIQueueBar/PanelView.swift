@@ -216,6 +216,8 @@ struct BucketSection: View {
             if group.bucket == .harrison, let s = store.laptopSensors {
                 LaptopSensorsRow(sensors: s)
                 if let m = s.memory { LaptopMemoryView(memory: m) }
+                LaptopProcessesView(sensors: s)
+                LaptopGPUChart(store: store)
             }
             if !group.runners.isEmpty {
                 StackedCPUChart(id: "cpu-\(group.bucket.key)", title: "CPU cores per runner",

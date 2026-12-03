@@ -305,14 +305,20 @@ struct StackedCPUChart: View {
     /// Cores of the machine the series run on (this Mac by default).
     let cap: Double
 
-    init(id: String, title: String, points: [RunnerCPUPoint], period: Period, store: Store, cap: Double = hostCoreCount) {
+    /// "cores", or "%" for a percentage series such as GPU load.
+    let unit: String
+
+    init(id: String, title: String, points: [RunnerCPUPoint], period: Period, store: Store, cap: Double = hostCoreCount,
+         unit: String = "cores") {
         self.id = id; self.title = title; self.points = capToHost(points, cap: cap); self.period = period; self.store = store
-        self.cap = cap
+        self.cap = cap; self.unit = unit
     }
+
+    private func fmt(_ v: Double) -> String { unit == "%" ? String(format: "%.0f%%", v) : cores(v) }
 
     /// 5, 10 or 20… rounded up from the peak, never above the machine's cores.
     private func yMax(_ peak: Double) -> Double {
-        let nice = [5.0, 10, 20, 40, 80].first { $0 >= peak * 1.02 } ?? peak
+        let nice = [5.0, 10, 20, 40, 80, 100].first { $0 >= peak * 1.02 } ?? peak
         return min(nice, cap)
     }
 
@@ -328,7 +334,7 @@ struct StackedCPUChart: View {
             let peak = byDate.values.map { $0.reduce(0) { $0 + $1.cores } }.max() ?? 0
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
-                    Text("\(title) · peak total \(cores(peak))").foregroundStyle(.secondary)
+                    Text("\(title) · peak \(unit == "%" ? "" : "total ")\(fmt(peak))").foregroundStyle(.secondary)
                     Spacer()
                     Text("hover for details").foregroundStyle(.tertiary)
                 }
@@ -353,8 +359,8 @@ struct StackedCPUChart: View {
                                         let total = at.reduce(0) { $0 + $1.cores }
                                         return .rows(title: title,
                                                      rows: at.map { HoverRow(color: color($0.label), label: $0.runner,
-                                                                             value: cores($0.cores), detail: $0.detail) },
-                                                     footer: at.isEmpty ? "No CPU recorded" : "Total \(cores(total)) cores")
+                                                                             value: fmt($0.cores), detail: $0.detail) },
+                                                     footer: at.isEmpty ? "Nothing recorded" : unit == "%" ? nil : "Total \(cores(total)) cores")
                                     })
                 }
                 .frame(height: 100 * UIScale)
@@ -493,7 +499,7 @@ struct LaptopChart: View {
 }
 
 /// Harrison's laptop's memory, laid out like iStat Menus' memory panel: pressure and memory rings, the breakdown,
-/// the biggest programs and swap.
+/// and swap.
 struct LaptopMemoryView: View {
     let memory: LaptopMemory
 
@@ -524,11 +530,6 @@ struct LaptopMemoryView: View {
                 .frame(height: 5 * UIScale)
             }
             .frame(minWidth: 120 * UIScale)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("PROCESSES").font(.s(10, .bold)).foregroundStyle(.orange)
-                ForEach(Array(m.top.enumerated()), id: \.offset) { _, p in row(dot: nil, p.name, p.bytes) }
-            }
-            .frame(minWidth: 140 * UIScale)
         }
         .padding(.vertical, 4)
     }
@@ -582,7 +583,31 @@ private struct Ring: View {
 /// there's no direct %). Starts at 4500 RPM, a guess for this ThinkPad, until the fan has run faster.
 func laptopFanMaxRPM() -> Int { max(4500, UserDefaults.standard.integer(forKey: "laptopFanMaxRPM")) }
 
-/// Battery, charge rate, CPU temperature and fan of Harrison's laptop, in one line of the panel.
+/// What the rest of the laptop (screen, SSD, Wi-Fi, RAM…) draws besides the CPU+GPU chip, W. Learned while the laptop
+/// runs on battery, where the battery's discharge is the whole laptop's draw: a running average of discharge minus
+/// the chip's. 4 W, a guess, until then.
+func laptopRestWatts() -> Double {
+    let v = UserDefaults.standard.double(forKey: "laptopRestWatts")
+    return v > 0 ? v : 4
+}
+
+@MainActor func learnLaptopRestWatts(_ s: LaptopSensors) {
+    guard !s.onAC, s.watts < -1, let chip = s.apuWatts else { return }
+    let rest = min(30, max(0.5, -s.watts - chip))
+    let old = UserDefaults.standard.double(forKey: "laptopRestWatts")
+    UserDefaults.standard.set(old > 0 ? old * 0.9 + rest * 0.1 : rest, forKey: "laptopRestWatts")
+    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "laptopRestWattsAt")
+}
+
+/// The laptop's power draw: measured from the battery while unplugged, else the chip's draw plus the learned rest.
+func laptopDrawWatts(_ s: LaptopSensors) -> (watts: Double, measured: Bool)? {
+    if !s.onAC, s.watts < 0 { return (-s.watts, true) }
+    guard let chip = s.apuWatts else { return nil }
+    return (chip + laptopRestWatts(), false)
+}
+
+/// Battery, power draw, CPU temperature, fan and GPU of Harrison's laptop, in one line of the panel; hover any of
+/// them for the detail.
 struct LaptopSensorsRow: View {
     let sensors: LaptopSensors
 
@@ -590,16 +615,24 @@ struct LaptopSensorsRow: View {
         let s = sensors
         HStack(spacing: 16 * UIScale) {
             item(s.onAC ? "battery.100percent.bolt" : battery(s.battery),
-                 "\(s.battery)%", !s.onAC && s.battery < 20 ? .red : .primary)
-            item("bolt", String(format: "%@%.1f W", s.watts < 0 ? "−" : "+", abs(s.watts)), s.watts < 0 ? .orange : .green,
-                 note: s.onAC ? s.status.lowercased() : "on battery")
+                 "\(s.battery)%", !s.onAC && s.battery < 20 ? .red : .primary, note: s.onAC ? "plugged in" : "on battery")
+                .help(batteryHelp(s))
+            if let d = laptopDrawWatts(s) {
+                item("bolt", String(format: "%@%.0f W", d.measured ? "" : "≈", d.watts), .primary, note: "using")
+                    .help(powerHelp(s, d))
+            }
             if let t = s.tempC {
                 item("thermometer.medium", String(format: "%.0f °C", t), t >= 90 ? .red : t >= 75 ? .orange : .primary, note: "CPU")
+                    .help(s.temps.map { String(format: "%@  %.0f °C", $0.name, $0.c) }.joined(separator: "\n"))
             }
             if let rpm = s.fanRPM {
                 let max = laptopFanMaxRPM()
-                item("fan", String(format: "%.0f%%", min(100, 100 * Double(rpm) / Double(max))), .primary,
-                     note: "\(rpm) RPM").help("100% = \(max) RPM, the fastest the fan has been seen")
+                item("fan", String(format: "%.0f%%", min(100, 100 * Double(rpm) / Double(max))), .primary, note: "\(rpm) RPM")
+                    .help("Fan \(rpm) RPM, mode \(s.fanLevel ?? "?")\n100% = \(max) RPM, the fastest it has been seen"
+                          + (max == 4500 ? " (a guess until the fan runs faster)" : ""))
+            }
+            if let g = s.gpuBusy {
+                item("cpu", String(format: "%.0f%%", g), g >= 80 ? .orange : .primary, note: "GPU").help(gpuHelp(s))
             }
             Spacer(minLength: 0)
         }
@@ -611,6 +644,65 @@ struct LaptopSensorsRow: View {
             Text(value).font(.s(12, .semibold).monospacedDigit()).foregroundStyle(color)
             if let note { Text(note).font(.s(10)).foregroundStyle(.secondary) }
         }
+        .contentShape(Rectangle())
+    }
+
+    private func batteryHelp(_ s: LaptopSensors) -> String {
+        var lines = ["Battery \(s.battery)%, \(s.status.lowercased())"]
+        if let now = s.energyNow, let full = s.energyFull { lines.append(String(format: "%.1f of %.1f Wh", now, full)) }
+        if let full = s.energyFull, let design = s.energyDesign, design > 0 {
+            lines.append(String(format: "Health %.0f%% (holds %.1f Wh, %.1f Wh when new)", 100 * full / design, full, design))
+        }
+        if let c = s.cycles { lines.append("\(c) charge cycles") }
+        if let v = s.volts { lines.append(String(format: "%.2f V", v)) }
+        if let l = s.chargeLimit, l < 100 { lines.append("Charges to \(l)%") }
+        if s.watts < -0.5, let now = s.energyNow {
+            lines.append("About \(hm(now / -s.watts)) left at this rate")
+        } else if s.watts > 0.5, let now = s.energyNow, let full = s.energyFull {
+            lines.append("About \(hm(max(0, full - now) / s.watts)) to full")
+        }
+        if s.onAC && s.status == "Not charging" { lines.append("Plugged in and held where it is (ThinkPad waits until it drops a little before charging)") }
+        return lines.joined(separator: "\n")
+    }
+
+    private func powerHelp(_ s: LaptopSensors, _ d: (watts: Double, measured: Bool)) -> String {
+        var lines: [String] = []
+        let chip = s.apuWatts
+        if d.measured {
+            lines.append(String(format: "Laptop using %.1f W, measured from the battery", d.watts))
+            if let chip {
+                lines.append(String(format: "  CPU + GPU chip  %.1f W", chip))
+                lines.append(String(format: "  Rest of the laptop (screen, SSD, Wi-Fi, RAM…)  %.1f W", max(0, d.watts - chip)))
+            }
+        } else {
+            let rest = laptopRestWatts()
+            let learned = UserDefaults.standard.double(forKey: "laptopRestWattsAt")
+            lines.append(String(format: "Laptop using about %.1f W", d.watts))
+            if let chip { lines.append(String(format: "  CPU + GPU chip  %.1f W (measured)", chip)) }
+            lines.append(String(format: "  Rest of the laptop (screen, SSD, Wi-Fi, RAM…)  ≈%.1f W ", rest)
+                         + (learned > 0 ? "(learned on battery, last \(Date(timeIntervalSince1970: learned).formatted(.dateTime.month(.abbreviated).day().hour().minute())))"
+                                        : "(a guess until it has run on battery)"))
+            if s.watts > 0.1 { lines.append(String(format: "  Charging the battery  %.1f W", s.watts)) }
+            lines.append(String(format: "From the charger ≈%.1f W", d.watts + max(0, s.watts)))
+            lines.append("Plugged in, there's no meter for the whole laptop, only for the chip.")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func gpuHelp(_ s: LaptopSensors) -> String {
+        var lines = [String(format: "GPU (Radeon 660M, built into the CPU chip) %.0f%% busy", s.gpuBusy ?? 0)]
+        if let u = s.vramUsed, let t = s.vramTotal, t > 0 {
+            lines.append(String(format: "Video memory %.2f of %.1f GB (taken from RAM)", u / 1e9, t / 1e9))
+        }
+        if let mhz = s.gpuMHz { lines.append(String(format: "Clock %.0f MHz", mhz)) }
+        if let t = s.gpuTemp { lines.append(String(format: "%.0f °C", t)) }
+        if let w = s.apuWatts { lines.append(String(format: "Chip (CPU + GPU) drawing %.1f W", w)) }
+        return lines.joined(separator: "\n")
+    }
+
+    private func hm(_ hours: Double) -> String {
+        let m = Int((hours * 60).rounded())
+        return m >= 60 ? "\(m / 60) h \(m % 60) min" : "\(m) min"
     }
 
     private func battery(_ pct: Int) -> String {
@@ -620,6 +712,53 @@ struct LaptopSensorsRow: View {
         case ..<63: return "battery.50percent"
         case ..<88: return "battery.75percent"
         default: return "battery.100percent"
+        }
+    }
+}
+
+/// Harrison's laptop's top 5 programs by CPU (over the last 10 s) and by memory, like iStat's process lists.
+struct LaptopProcessesView: View {
+    let sensors: LaptopSensors
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 20 * UIScale) {
+            column("TOP CPU", sensors.topCPU.map { ($0.name, cores($0.cores) + " cores") },
+                   empty: "measuring (needs two readings)")
+            column("TOP MEMORY", (sensors.memory?.top ?? []).map { ($0.name, gb($0.bytes)) }, empty: "—")
+        }
+    }
+
+    private func column(_ title: String, _ rows: [(String, String)], empty: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.s(10, .bold)).foregroundStyle(.orange)
+            if rows.isEmpty { Text(empty).font(.s(11)).foregroundStyle(.tertiary) }
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
+                HStack {
+                    Text(r.0).font(.s(11)).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(r.1).font(.s(11).monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func gb(_ bytes: Double) -> String {
+        bytes >= 1e9 ? String(format: "%.1f GB", bytes / 1e9) : String(format: "%.0f MB", bytes / 1e6)
+    }
+}
+
+/// Harrison's laptop's GPU load over the period.
+struct LaptopGPUChart: View {
+    @ObservedObject var store: Store
+
+    var body: some View {
+        let points = store.history.laptopGPU(period: store.period)
+        if points.isEmpty {
+            Text("Laptop GPU load: collecting (one point per minute)").font(.s(10)).foregroundStyle(.tertiary)
+        } else {
+            StackedCPUChart(id: "gpu-laptop", title: "Laptop GPU load", points: points, period: store.period,
+                            store: store, cap: 100, unit: "%")
         }
     }
 }
