@@ -44,6 +44,15 @@ Click a job to open it on GitHub. History lives in `~/Library/Application Suppor
 
 `CIQueueBar --snapshot out.png [--period 1D] [--group Repo|Branch|Workflow|Job] [--hover queue-linux|cpu-linux|cpu-group <unix time>]` renders that panel with live data to a PNG.
 
+## Disk use
+
+The app is written to keep SSD writes small:
+
+- `~/Library/Application Support/CIQueueBar/history.jsonl` is append-only: one JSON line per refresh (about 300 KB a day). Lines older than 31 days are pruned with one full rewrite, at launch, and only once they're a day past the window. Other readers can tail it; a prune replaces the file, so follow it by name (`tail -F`).
+- `~/Library/Caches/CIQueueBar/etags.json` (GitHub ETags and response bodies, so 304 replies don't count against the API limit) is a warm start for the next launch only. It's written at most every 30 minutes and on quit, with fields the app never reads (`*_url` links, repository objects) stripped, so it stays around 3 MB.
+- `~/Library/Logs/CIQueueBar.log` gets a GitHub-usage summary every 30 minutes and a line per priority change, and starts over at 256 KB.
+- Settings (UserDefaults) change only when you change something; the learned laptop power value is saved at most every 10 minutes.
+
 ## Install
 
 ```sh

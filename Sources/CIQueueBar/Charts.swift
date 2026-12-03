@@ -543,7 +543,7 @@ struct CPUSection: View {
                     Spacer()
                 }
                 .contentShape(Rectangle())
-                .onTapGesture { debugLog("tap: hover job \(j.url?.absoluteString ?? "-")"); if let u = j.url { NSWorkspace.shared.open(u) } }
+                .onTapGesture { if let u = j.url { NSWorkspace.shared.open(u) } }
                 .priorityMenu(j, store)
             }
 
@@ -688,16 +688,33 @@ func laptopFanMaxRPM() -> Int { max(4500, UserDefaults.standard.integer(forKey: 
 /// runs on battery, where the battery's discharge is the whole laptop's draw: a running average of discharge minus
 /// the chip's. 4 W, a guess, until then.
 func laptopRestWatts() -> Double {
-    let v = UserDefaults.standard.double(forKey: "laptopRestWatts")
+    let v = RestWatts.value ?? UserDefaults.standard.double(forKey: "laptopRestWatts")
     return v > 0 ? v : 4
 }
+
+/// The learned value lives in memory (updated every 10 s on battery) and goes to UserDefaults at most every 10 minutes.
+enum RestWatts {
+    nonisolated(unsafe) static var value: Double?
+    nonisolated(unsafe) static var learnedAt: Double?
+    nonisolated(unsafe) static var saved = Date.distantPast
+}
+
+func laptopRestWattsLearnedAt() -> Double { RestWatts.learnedAt ?? UserDefaults.standard.double(forKey: "laptopRestWattsAt") }
 
 @MainActor func learnLaptopRestWatts(_ s: LaptopSensors) {
     guard !s.onAC, s.watts < -1, let chip = s.apuWatts else { return }
     let rest = min(30, max(0.5, -s.watts - chip))
-    let old = UserDefaults.standard.double(forKey: "laptopRestWatts")
-    UserDefaults.standard.set(old > 0 ? old * 0.9 + rest * 0.1 : rest, forKey: "laptopRestWatts")
-    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "laptopRestWattsAt")
+    let old = RestWatts.value ?? UserDefaults.standard.double(forKey: "laptopRestWatts")
+    RestWatts.value = old > 0 ? old * 0.9 + rest * 0.1 : rest
+    RestWatts.learnedAt = Date().timeIntervalSince1970
+    if Date().timeIntervalSince(RestWatts.saved) >= 600 { saveLaptopRestWatts() }
+}
+
+@MainActor func saveLaptopRestWatts() {
+    guard let v = RestWatts.value, let at = RestWatts.learnedAt else { return }
+    UserDefaults.standard.set(v, forKey: "laptopRestWatts")
+    UserDefaults.standard.set(at, forKey: "laptopRestWattsAt")
+    RestWatts.saved = Date()
 }
 
 /// The laptop's power draw: measured from the battery while unplugged, else the chip's draw plus the learned rest.
@@ -805,7 +822,7 @@ struct LaptopSensorsRow: View {
             : intoBattery > 0.05 ? "Plugged in: the wall powers the laptop and charges the battery."
             : "Plugged in: the wall powers the laptop; the battery is full enough and resting."
 
-        let learned = UserDefaults.standard.double(forKey: "laptopRestWattsAt")
+        let learned = laptopRestWattsLearnedAt()
         let usingNote = "Rest of laptop: screen, SSD, Wi-Fi, RAM and the rest of the board. "
             + (d.measured ? "Measured from the battery, which powers the whole laptop while it's unplugged."
                : "Plugged in, only the chip has a power meter, so the rest is "

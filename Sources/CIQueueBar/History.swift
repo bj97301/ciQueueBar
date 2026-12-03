@@ -128,7 +128,8 @@ final class HistoryStore {
         let cutoff = Date().timeIntervalSince1970 - keep
         let all = text.split(separator: "\n").compactMap { try? dec.decode(Sample.self, from: Data($0.utf8)) }
         samples = all.filter { $0.t >= cutoff }.sorted { $0.t < $1.t }
-        if samples.count != all.count { rewrite() }   // prune old lines only when needed
+        // Prune (a full rewrite) only once lines are a day past the window, so relaunches don't rewrite ~9 MB each time.
+        if let oldest = all.map(\.t).min(), oldest < cutoff - 86400 { rewrite() }
     }
 
     func append(_ s: Sample) {

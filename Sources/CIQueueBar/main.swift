@@ -35,6 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Fastest the laptop's fan has been seen spinning: 100% for its fan % (see laptopFanMaxRPM()).
     private var fanMaxRPM = laptopFanMaxRPM()
 
+    func applicationWillTerminate(_ notification: Notification) {
+        client.saveETags(force: true)
+        saveLaptopRestWatts()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem.button?.title = "CI …"
         statusItem.button?.target = self
@@ -64,7 +69,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func toggle(_ sender: NSStatusBarButton) {
         let b = sender
-        debugLog("toggle: shown \(popover.isShown), app active \(NSApp.isActive)")
         if popover.isShown { popover.performClose(nil); return }
         // The panel was open and this same click closed it: leave it closed rather than showing it again.
         if Date().timeIntervalSince(lastClose) < 0.5 { lastClose = .distantPast; return }
@@ -91,22 +95,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let panel = self.popover.contentViewController?.view.window?.frame ?? .zero
                 let item = self.statusItem.button?.window?.frame ?? .zero
                 if panel.contains(at) || item.contains(at) {
-                    debugLog("outside-click monitor: click at \(at) is inside panel \(panel) / item \(item); ignored")
                     return
                 }
-                debugLog("outside-click monitor: click at \(at) outside panel \(panel); front app \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"); closing")
                 self.popover.performClose(nil)
             }
         }
         if let u = store.updated, Date().timeIntervalSince(u) > 20 { refresh() }
         sampleCPU()
-    }
-
-    nonisolated func popoverShouldClose(_ popover: NSPopover) -> Bool {
-        let stack = Thread.callStackSymbols.prefix(14).map { "    " + $0 }.joined(separator: "\n")
-        let event = MainActor.assumeIsolated { NSApp.currentEvent.map { "\($0.type.rawValue) win \($0.windowNumber) at \(NSEvent.mouseLocation)" } ?? "none" }
-        debugLog("popoverShouldClose; app active \(MainActor.assumeIsolated { NSApp.isActive }); event \(event)\n\(stack)")
-        return true
     }
 
     nonisolated func popoverWillClose(_ notification: Notification) {
@@ -115,7 +110,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     nonisolated func popoverDidClose(_ notification: Notification) {
         Task { @MainActor in
-            debugLog("popoverDidClose; app active \(NSApp.isActive), reshown \(popover.isShown)")
             // Reopened meanwhile (e.g. a click on the menu bar item closes then reopens): keep its monitors and focus.
             if popover.isShown { return }
             removeMonitors()
@@ -474,7 +468,7 @@ func debugLog(_ message: String) {
     let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/CIQueueBar.log")
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
     if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-       (attrs[.size] as? Int ?? 0) > 1_000_000 { try? FileManager.default.removeItem(at: url) }
+       (attrs[.size] as? Int ?? 0) > 256_000 { try? FileManager.default.removeItem(at: url) }
     if let h = try? FileHandle(forWritingTo: url) {
         h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
     } else {

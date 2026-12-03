@@ -12,6 +12,12 @@ final class GitHubClient: @unchecked Sendable {
     /// relaunch or a --snapshot run starts warm.
     private var etags: [String: (etag: String, body: Data)] = [:]
     private var etagsDirty = false
+    /// Last time the ETag cache was written. It's only a warm start for the next launch, so it's saved at most every
+    /// 30 minutes and on quit rather than after every refresh (it was ~9 MB rewritten every minute).
+    private var etagsSaved = Date.distantPast
+    /// Refresh counters summed between debug log lines (one line every 30 minutes, not every refresh).
+    private var callTotals = [0, 0, 0]
+    private var callsLogged = Date()
     /// Requests this refresh: [counted, not modified (free)], logged per refresh.
     private var calls = [0, 0]
     private static let etagFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -26,20 +32,45 @@ final class GitHubClient: @unchecked Sendable {
         if let data = try? Data(contentsOf: Self.etagFile),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: [String: String]] {
             for (path, v) in obj {
-                if let e = v["e"], let b = v["b"].flatMap({ Data(base64Encoded: $0) }) { etags[path] = (e, b) }
+                if let e = v["e"], let b = v["b"].flatMap({ Data(base64Encoded: $0) }) {
+                    let c = Self.compact(b)
+                    if c.count < b.count { etagsDirty = true }   // a cache from before compaction: write the smaller copy once
+                    etags[path] = (e, c)
+                }
             }
         }
     }
 
     /// Writes the ETag cache, keeping the 400 most useful entries (list calls first, then the rest).
-    func saveETags() {
-        let snapshot: [String: (etag: String, body: Data)] = lock.withLock { defer { etagsDirty = false }; return etagsDirty ? etags : [:] }
+    func saveETags(force: Bool = false) {
+        let snapshot: [String: (etag: String, body: Data)] = lock.withLock {
+            guard etagsDirty, force || Date().timeIntervalSince(etagsSaved) >= 1800 else { return [:] }
+            etagsDirty = false; etagsSaved = Date()
+            return etags
+        }
         guard !snapshot.isEmpty else { return }
         let keep = snapshot.sorted { ($0.key.contains("/jobs") ? 1 : 0) < ($1.key.contains("/jobs") ? 1 : 0) }.prefix(400)
         var obj: [String: [String: String]] = [:]
         for (k, v) in keep { obj[k] = ["e": v.etag, "b": v.body.base64EncodedString()] }
         try? FileManager.default.createDirectory(at: Self.etagFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? JSONSerialization.data(withJSONObject: obj) { try? data.write(to: Self.etagFile, options: .atomic) }
+    }
+
+    /// Drops the parts of a GitHub response the app never reads before caching it: `*_url` links (except html_url),
+    /// node ids and the full repository objects on every run. Cuts the cached runs lists by most of their size.
+    static func compact(_ data: Data) -> Data {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else { return data }
+        func strip(_ v: Any) -> Any {
+            if let d = v as? [String: Any] {
+                var o: [String: Any] = [:]
+                for (k, x) in d where !(k == "repository" || k == "head_repository" || k == "node_id"
+                                         || (k.hasSuffix("_url") && k != "html_url")) { o[k] = strip(x) }
+                return o
+            }
+            if let a = v as? [Any] { return a.map(strip) }
+            return v
+        }
+        return (try? JSONSerialization.data(withJSONObject: strip(obj))) ?? data
     }
 
     private static func parseDate(_ s: Any?) -> Date? {
@@ -81,7 +112,7 @@ final class GitHubClient: @unchecked Sendable {
             if let r = (http.value(forHTTPHeaderField: "x-ratelimit-remaining")).flatMap(Int.init) { rateRemaining = r }
             if let r = (http.value(forHTTPHeaderField: "x-ratelimit-limit")).flatMap(Int.init) { rateLimit = r }
             if http.statusCode == 401 { token = nil }
-            if http.statusCode == 200, let e = http.value(forHTTPHeaderField: "ETag") { etags[path] = (e, data); etagsDirty = true }
+            if http.statusCode == 200, let e = http.value(forHTTPHeaderField: "ETag") { etags[path] = (e, Self.compact(data)); etagsDirty = true }
             }
             lock.withLock { calls[http.statusCode == 304 ? 1 : 0] += 1 }
             if http.statusCode == 304, let cached { return try JSONSerialization.jsonObject(with: cached.body) }
@@ -281,8 +312,13 @@ final class GitHubClient: @unchecked Sendable {
             let parts = u.pathComponents; return parts.firstIndex(of: "runs").flatMap { Int(parts[$0 + 1]) } } })
         lock.withLock { jobCache = jobCache.filter { active.contains($0.key) || Date().timeIntervalSince($0.value.at) < 300 } }
         saveETags()
-        let c = lock.withLock { defer { calls = [0, 0] }; return calls }
-        debugLog("refresh: \(c[0]) GitHub calls counted, \(c[1]) not modified (free), \(s.jobs.count) active jobs, \(repos.count) repos")
+        let summary: String? = lock.withLock {
+            callTotals[0] += calls[0]; callTotals[1] += calls[1]; callTotals[2] += 1; calls = [0, 0]
+            guard Date().timeIntervalSince(callsLogged) >= 1800 else { return nil }
+            defer { callTotals = [0, 0, 0]; callsLogged = Date() }
+            return "refresh: \(callTotals[2]) refreshes, \(callTotals[0]) GitHub calls counted, \(callTotals[1]) not modified (free); now \(s.jobs.count) active jobs, \(repos.count) repos"
+        }
+        if let summary { debugLog(summary) }
         return s
     }
 }
