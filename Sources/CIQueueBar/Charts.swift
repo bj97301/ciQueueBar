@@ -767,31 +767,43 @@ struct LaptopSensorsRow: View {
             InfoSection(title: "Now", rows: now, note: note), InfoSection(title: "Battery health", rows: health)])
     }
 
+    /// Two views of the same power: what the laptop uses (chip + rest), and where it comes from (wall, battery),
+    /// plus whatever the wall sends into the battery on top.
     private func powerCard(_ s: LaptopSensors, _ d: (watts: Double, measured: Bool)) -> HoverContent {
-        var rows: [InfoRow] = []
+        let approx = d.measured ? "" : "≈"
+        var using: [InfoRow] = []
         let chip = s.apuWatts
-        if let chip { rows.append(InfoRow(label: "CPU + GPU chip", value: w(chip), color: .orange)) }
+        if let chip { using.append(InfoRow(label: "CPU + GPU chip", value: w(chip), color: .orange)) }
         let rest = d.measured ? max(0, d.watts - (chip ?? 0)) : laptopRestWatts()
-        rows.append(InfoRow(label: "Rest of laptop", value: (d.measured ? "" : "≈") + w(rest), color: .blue))
-        rows.append(InfoRow(label: "Laptop total", value: (d.measured ? "" : "≈") + w(d.watts), total: true))
-        var sections = [InfoSection(title: "Using", rows: rows)]
-        let restNote = "Rest of laptop: screen, SSD, Wi-Fi, RAM and the rest of the board."
-        if !d.measured {
-            // Only worth a section when some of the charger's power is going into the battery.
-            if s.watts > 0.05 {
-                sections.append(InfoSection(title: "Charger", rows: [
-                    InfoRow(label: "Laptop", value: "≈" + w(d.watts)),
-                    InfoRow(label: "Charging the battery", value: w(s.watts), color: .green),
-                    InfoRow(label: "From the charger", value: "≈" + w(d.watts + s.watts), total: true)]))
-            }
-            let learned = UserDefaults.standard.double(forKey: "laptopRestWattsAt")
-            sections[sections.count - 1].note = restNote + " Plugged in, only the chip has a power meter, so the rest is "
-                + (learned > 0 ? "learned from the battery while it's unplugged (last \(Date(timeIntervalSince1970: learned).formatted(.dateTime.month(.abbreviated).day().hour().minute())))."
-                               : "a 4 W guess until it has run on battery.")
-        } else {
-            sections[0].note = restNote + " Measured from the battery, which powers the whole laptop while it's unplugged."
+        using.append(InfoRow(label: "Rest of laptop", value: approx + w(rest), color: .blue))
+        using.append(InfoRow(label: "Laptop total", value: approx + w(d.watts), total: true))
+
+        // s.watts: + into the battery, − out of it. Plugged in, the wall covers the laptop plus any charging, minus
+        // whatever the battery adds when the laptop wants more than the charger gives.
+        let fromBattery = max(0, -s.watts), intoBattery = max(0, s.watts)
+        let fromWall = s.onAC ? max(0, d.watts - fromBattery) : 0
+        var source: [InfoRow] = [
+            InfoRow(label: "Wall", value: s.onAC ? approx + w(fromWall) : "unplugged", color: s.onAC ? .green : nil),
+            InfoRow(label: "Battery", value: fromBattery > 0.05 ? w(fromBattery) : "0 W", color: fromBattery > 0.05 ? .yellow : nil),
+        ]
+        if intoBattery > 0.05 {
+            source.append(InfoRow(label: "Wall, charging the battery", value: w(intoBattery), color: .green))
+            source.append(InfoRow(label: "Wall total", value: approx + w(fromWall + intoBattery), total: true))
         }
-        return .table(title: "Power", symbol: "bolt", sections: sections)
+        let sourceNote: String = !s.onAC ? "Unplugged: the battery powers everything, and its drain is measured."
+            : fromBattery > 0.05 ? "Plugged in but the laptop wants more than the charger gives, so the battery tops it up."
+            : intoBattery > 0.05 ? "Plugged in: the wall powers the laptop and charges the battery."
+            : "Plugged in: the wall powers the laptop; the battery is full enough and resting."
+
+        let learned = UserDefaults.standard.double(forKey: "laptopRestWattsAt")
+        let usingNote = "Rest of laptop: screen, SSD, Wi-Fi, RAM and the rest of the board. "
+            + (d.measured ? "Measured from the battery, which powers the whole laptop while it's unplugged."
+               : "Plugged in, only the chip has a power meter, so the rest is "
+                 + (learned > 0 ? "learned from the battery while it's unplugged (last \(Date(timeIntervalSince1970: learned).formatted(.dateTime.month(.abbreviated).day().hour().minute())))."
+                                : "a 4 W guess until it has run on battery."))
+        return .table(title: "Power", symbol: "bolt", sections: [
+            InfoSection(title: "Laptop is using", rows: using, note: usingNote),
+            InfoSection(title: "Coming from", rows: source, note: sourceNote)])
     }
 
     private func tempCard(_ s: LaptopSensors) -> HoverContent {
