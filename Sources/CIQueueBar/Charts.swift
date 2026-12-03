@@ -441,7 +441,7 @@ struct StackedCPUChart: View {
 
     private var labels: [String] { points.map(\.label).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } } }
     private func color(_ label: String) -> Color {
-        label == "other" ? .gray : seriesPalette[(labels.firstIndex(of: label) ?? 0) % seriesPalette.count]
+        label == "other" || label == "Other use" ? .gray : seriesPalette[(labels.firstIndex(of: label) ?? 0) % seriesPalette.count]
     }
 
     var body: some View {
@@ -598,22 +598,6 @@ struct LaptopStatusText: View {
     }
 }
 
-/// Whole-laptop CPU over the period: CI jobs (runner services) stacked under everything else Harrison does.
-struct LaptopChart: View {
-    let runners: [String]
-    let store: Store
-
-    var body: some View {
-        let points = store.history.laptopCPU(runners: runners, period: store.period)
-        if points.isEmpty {
-            Text("Laptop CPU: no readings yet (the laptop is read over ssh while it is on)")
-                .font(.s(10)).foregroundStyle(.tertiary)
-        } else {
-            StackedCPUChart(id: "cpu-laptop", title: "Laptop CPU cores, CI vs other use", points: points, period: store.period,
-                            store: store, cap: store.laptop?.cpus ?? laptopCoreCount)
-        }
-    }
-}
 
 /// Harrison's laptop's memory, laid out like iStat Menus' memory panel: pressure and memory rings, the breakdown,
 /// and swap.

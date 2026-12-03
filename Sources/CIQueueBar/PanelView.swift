@@ -212,17 +212,25 @@ struct BucketSection: View {
                 }
             }
             HistoryChart(bins: bins, period: store.period, bucket: group.bucket, store: store)
-            if group.bucket == .harrison { LaptopChart(runners: group.runners.map(\.name), store: store) }
             if group.bucket == .harrison, let s = store.laptopSensors {
                 LaptopSensorsRow(sensors: s, store: store)
                 if let m = s.memory { LaptopMemoryView(memory: m) }
                 LaptopProcessesView(sensors: s, cpus: store.laptop?.cpus ?? laptopCoreCount)
             }
             if !group.runners.isEmpty {
-                StackedCPUChart(id: "cpu-\(group.bucket.key)", title: "CPU cores per runner",
-                                points: store.history.runnerCPU(runners: group.runners.map(\.name), period: store.period),
-                                period: store.period, store: store,
-                                cap: group.bucket == .harrison ? (store.laptop?.cpus ?? laptopCoreCount) : hostCoreCount)
+                let names = group.runners.map(\.name)
+                if group.bucket == .harrison {
+                    // One chart for the laptop: each runner's cores, with everything else Harrison runs stacked on top
+                    // (whole-laptop CPU minus the runners).
+                    let other = store.history.laptopCPU(runners: names, period: store.period).filter { $0.label == "Other use" }
+                    StackedCPUChart(id: "cpu-\(group.bucket.key)", title: "Laptop CPU cores, per runner and other use",
+                                    points: store.history.runnerCPU(runners: names, period: store.period) + other,
+                                    period: store.period, store: store, cap: store.laptop?.cpus ?? laptopCoreCount)
+                } else {
+                    StackedCPUChart(id: "cpu-\(group.bucket.key)", title: "CPU cores per runner",
+                                    points: store.history.runnerCPU(runners: names, period: store.period),
+                                    period: store.period, store: store, cap: hostCoreCount)
+                }
             }
             if !group.runners.isEmpty { RunnerStrip(runners: group.runners, cpu: store.cpu) }
             ForEach(group.queued) { JobRow(job: $0, cpu: nil, store: store) }
