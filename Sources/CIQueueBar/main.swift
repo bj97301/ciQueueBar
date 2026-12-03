@@ -234,12 +234,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if laptopTrail.count > 30 { laptopTrail.removeFirst(laptopTrail.count - 30) }
     }
 
-    /// Menu bar: CPU graph + "CI CPU % of this Mac" + queue counts, e.g. [▁▃▇] 35%  Mac 2▶  BS 1⏳
+    /// Menu bar: CPU graph + "CI CPU % of this Mac" + queue counts, e.g. [▁▃▇] Mac 35%  Mac 2▶  BS 1⏳
     private func updateTitle() {
         guard let button = statusItem.button else { return }
         let active = store.snapshot.groups.filter { $0.bucket != .harrison && (!$0.queued.isEmpty || !$0.running.isEmpty) }
         let now = cpuTrail.last.map { $0.mac + $0.linux } ?? 0
-        var parts: [String] = []
+        // Named, so it isn't mistaken for the laptop's item next to it, which has the same graph-and-percent look.
+        var parts: [String] = ["Mac"]
         if !cpuTrail.isEmpty { parts.append(String(format: "%.0f%%", 100 * now / max(1, hostCores))) }
         if store.error != nil && store.snapshot.jobs.isEmpty {
             parts.append("CI ⚠︎")
@@ -263,13 +264,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         updateLaptopTitle()
     }
 
-    /// Laptop item: [▁▃▇] 37% (CI green under the rest of Harrison's use, full height = its CPUs), "—" when unreachable.
+    /// Laptop item: [▁▃▇] Harrison 37% (CI green under the rest of Harrison's use, full height = its CPUs), "—" when unreachable.
     private func updateLaptopTitle() {
         guard let button = laptopItem.button else { return }
         let cpus = store.laptop?.cpus ?? laptopCoreCount
         let live = laptopTrail.last ?? nil
         let g = store.snapshot.groups.first { $0.bucket == .harrison }
-        var text = " " + (live.map { String(format: "%.0f%%", 100 * $0.total / cpus) } ?? "—")
+        var text = " Harrison " + (live.map { String(format: "%.0f%%", 100 * $0.total / cpus) } ?? "—")
         if let g, !g.queued.isEmpty || !g.running.isEmpty {
             text += "  " + (g.queued.isEmpty ? "" : "\(g.queued.count)⏳") + (g.running.isEmpty ? "" : "\(g.running.count)▶")
         }
