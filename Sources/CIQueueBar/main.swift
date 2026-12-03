@@ -3,9 +3,8 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    /// One menu bar item: this Mac's CI graph and status, then Harrison's laptop's (when config `laptopHost` is set).
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    /// Harrison's laptop: its own item and graph, hidden unless config `laptopHost` is set.
-    private let laptopItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let client = GitHubClient()
     private let sampler = CPUSampler()
     private let applier = PriorityApplier()
@@ -30,10 +29,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusItem.button?.title = "CI …"
         statusItem.button?.target = self
         statusItem.button?.action = #selector(toggle(_:))
-        laptopItem.button?.title = ""
-        laptopItem.button?.target = self
-        laptopItem.button?.action = #selector(toggle(_:))
-        laptopItem.isVisible = Config.load().laptopHost != nil
         store.laptopSeen = store.history.laptopLastSeen()
         popover.behavior = .transient
         popover.animates = false   // open and close instantly
@@ -83,8 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 guard let self, self.popover.isShown else { return }
                 let panel = self.popover.contentViewController?.view.window?.frame ?? .zero
                 let item = self.statusItem.button?.window?.frame ?? .zero
-                let item2 = self.laptopItem.button?.window?.frame ?? .zero
-                if panel.contains(at) || item.contains(at) || item2.contains(at) {
+                if panel.contains(at) || item.contains(at) {
                     debugLog("outside-click monitor: click at \(at) is inside panel \(panel) / item \(item); ignored")
                     return
                 }
@@ -234,13 +228,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if laptopTrail.count > 30 { laptopTrail.removeFirst(laptopTrail.count - 30) }
     }
 
-    /// Menu bar: CPU graph + "CI CPU % of this Mac" + queue counts, e.g. [▁▃▇] Mac 35%  Mac 2▶  BS 1⏳
+    /// Menu bar: this Mac's CPU graph, "CI CPU % of this Mac" and queue counts, then Harrison's laptop's graph and
+    /// CPU %, e.g. [▁▃▇] Mac 35%  Mac 2▶  BS 1⏳   [▁▂▅] Harrison 37% 1▶. The graphs sit inline as text attachments.
     private func updateTitle() {
         guard let button = statusItem.button else { return }
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        let title = NSMutableAttributedString()
+        func text(_ s: String, dim: Bool = false) {
+            title.append(NSAttributedString(string: s, attributes: [.font: font, .foregroundColor:
+                dim ? NSColor.secondaryLabelColor.withAlphaComponent(0.6) : NSColor.labelColor]))
+        }
+        func graph(_ img: NSImage) {
+            let a = NSTextAttachment()
+            a.image = img
+            a.bounds = NSRect(x: 0, y: (font.capHeight - img.size.height) / 2, width: img.size.width, height: img.size.height)
+            title.append(NSAttributedString(attachment: a))
+        }
+
+        // This Mac: VM CI (green) under the Mac's own runners (blue).
         let active = store.snapshot.groups.filter { $0.bucket != .harrison && (!$0.queued.isEmpty || !$0.running.isEmpty) }
         let now = cpuTrail.last.map { $0.mac + $0.linux } ?? 0
-        // Named, so it isn't mistaken for the laptop's item next to it, which has the same graph-and-percent look.
-        var parts: [String] = ["Mac"]
+        var parts: [String] = []
         if !cpuTrail.isEmpty { parts.append(String(format: "%.0f%%", 100 * now / max(1, hostCores))) }
         if store.error != nil && store.snapshot.jobs.isEmpty {
             parts.append("CI ⚠︎")
@@ -254,35 +262,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 return s
             }
         }
-        button.attributedTitle = NSAttributedString(
-            string: " " + parts.joined(separator: "  "),
-            attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)])
-        button.image = cpuTrail.isEmpty ? nil : cpuGraph()
-        button.imagePosition = .imageLeft
-        button.toolTip = String(format: "CI CPU: %.1f cores (Mac %.1f, Linux %.1f) of %.0f", now,
-                                cpuTrail.last?.mac ?? 0, cpuTrail.last?.linux ?? 0, hostCores)
-        updateLaptopTitle()
-    }
+        if !cpuTrail.isEmpty { graph(cpuGraph()) }
+        text(" Mac " + parts.joined(separator: "  "))
+        var tip = String(format: "Mac: CI %.1f cores (Mac runners %.1f, Linux VM %.1f) of %.0f", now,
+                         cpuTrail.last?.mac ?? 0, cpuTrail.last?.linux ?? 0, hostCores)
 
-    /// Laptop item: [▁▃▇] Harrison 37% (CI green under the rest of Harrison's use, full height = its CPUs), "—" when unreachable.
-    private func updateLaptopTitle() {
-        guard let button = laptopItem.button else { return }
-        let cpus = store.laptop?.cpus ?? laptopCoreCount
-        let live = laptopTrail.last ?? nil
-        let g = store.snapshot.groups.first { $0.bucket == .harrison }
-        var text = " Harrison " + (live.map { String(format: "%.0f%%", 100 * $0.total / cpus) } ?? "—")
-        if let g, !g.queued.isEmpty || !g.running.isEmpty {
-            text += "  " + (g.queued.isEmpty ? "" : "\(g.queued.count)⏳") + (g.running.isEmpty ? "" : "\(g.running.count)▶")
+        // Harrison's laptop: CI (green) under the rest of his use (orange), full height = its CPUs; dim when unreachable.
+        if Config.load().laptopHost != nil {
+            let cpus = store.laptop?.cpus ?? laptopCoreCount
+            let live = laptopTrail.last ?? nil
+            let trail = Array(repeating: nil, count: max(0, 30 - laptopTrail.count)) + laptopTrail.suffix(30)
+            text("   ")
+            graph(barGraph(trail.map { $0.map { (low: $0.ci, high: $0.total - $0.ci) } }, cap: cpus,
+                           low: .systemGreen, high: .systemOrange, dim: live == nil))
+            var t = " Harrison " + (live.map { String(format: "%.0f%%", 100 * $0.total / cpus) } ?? "—")
+            if let g = store.snapshot.groups.first(where: { $0.bucket == .harrison }), !g.queued.isEmpty || !g.running.isEmpty {
+                t += " " + (g.queued.isEmpty ? "" : "\(g.queued.count)⏳") + (g.running.isEmpty ? "" : "\(g.running.count)▶")
+            }
+            text(t, dim: live == nil)
+            tip += "\n" + (store.laptop.map { String(format: "Harrison's laptop: %.1f of %.0f cores busy (CI %.1f)", $0.busy, $0.cpus, live?.ci ?? 0) }
+                ?? "Harrison's laptop: unreachable (off or asleep)")
         }
-        button.attributedTitle = NSAttributedString(string: text, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular),
-            .foregroundColor: live == nil ? NSColor.secondaryLabelColor.withAlphaComponent(0.6) : NSColor.labelColor])
-        let trail = Array(repeating: nil, count: max(0, 30 - laptopTrail.count)) + laptopTrail.suffix(30)
-        button.image = barGraph(trail.map { $0.map { (low: $0.ci, high: $0.total - $0.ci) } }, cap: cpus,
-                                low: .systemGreen, high: .systemOrange, dim: live == nil)
-        button.imagePosition = .imageLeft
-        button.toolTip = store.laptop.map { String(format: "Harrison's laptop: %.1f of %.0f cores busy (CI %.1f)", $0.busy, $0.cpus, live?.ci ?? 0) }
-            ?? "Harrison's laptop: unreachable (off or asleep)"
+        button.image = nil
+        button.attributedTitle = title
+        button.toolTip = tip
     }
 
     /// Bar graph of the last 5 minutes: `low` stacked under `high`, full height = `cap` cores; nil bars are empty.
