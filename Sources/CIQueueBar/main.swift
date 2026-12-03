@@ -134,6 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 store.error = nil
                 if store.priorities.prune(live: Set(s.jobs.map(\.id))) { store.priorities.save() }
                 recordSample()
+                await recordDurations(s)
                 if store.history.samples.count <= 1 {
                     let older = await client.backfill(config: config, runners: s.runners)
                     store.history.merge(older)
@@ -145,6 +146,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             store.updated = Date()
             store.refreshing = false
             updateTitle()
+        }
+    }
+
+    /// Timing history for the progress estimates: successful jobs seen finishing in this refresh (free), plus, for
+    /// one running job's workflow with under 3 runs on record, its last 6 successful runs from GitHub (once per 6 h).
+    private func recordDurations(_ s: Snapshot) async {
+        var found = client.drainFinished()
+        if let j = s.jobs.first(where: { $0.isRunning && store.durations.needsBackfill(
+            jobKey(repo: $0.repo, workflow: $0.workflow, name: $0.name), repo: $0.repo, workflow: $0.workflow) }) {
+            store.durations.markBackfilled(repo: j.repo, workflow: j.workflow)
+            found += await client.successfulJobs(repo: j.repo, workflow: j.workflow)
+        }
+        guard !found.isEmpty else { return }
+        store.durations.add(found.map { f in
+            let bucket = Bucket.classify(f.labels, runners: s.runners, runnerName: f.runnerName)
+            return RunTime(id: f.id, k: jobKey(repo: f.repo, workflow: f.workflow, name: f.name), b: bucket.key,
+                           d: f.completed.timeIntervalSince(f.started), at: f.completed.timeIntervalSince1970,
+                           load: loadDuring(f.started, f.completed, bucket))
+        })
+    }
+
+    /// How busy a machine was over a time span, from the CPU history (same measure as Store.loadNow).
+    private func loadDuring(_ start: Date, _ end: Date, _ bucket: Bucket) -> Double? {
+        let a = start.timeIntervalSince1970, b = end.timeIntervalSince1970 + 60
+        let samples = store.history.samples.filter { $0.t >= a && $0.t <= b }
+        switch bucket {
+        case .harrison:
+            let h = samples.compactMap(\.h)
+            return h.isEmpty ? nil : h.reduce(0, +) / Double(h.count) / laptopCoreCount
+        case .mac, .linux:
+            let c = samples.compactMap(\.c).map { $0.filter { !Bucket.isHarrison(name: $0.key) }.values.reduce(0, +) }
+            return c.isEmpty ? nil : c.reduce(0, +) / Double(c.count) / hostCoreCount
+        default: return nil
         }
     }
 

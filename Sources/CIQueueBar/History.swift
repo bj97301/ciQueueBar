@@ -96,6 +96,13 @@ enum Period: String, CaseIterable, Identifiable {
     }
 }
 
+/// Start of the first of `count` time slices of `width` seconds ending with the one that holds `end`. Slices sit on
+/// fixed clock boundaries (multiples of `width`), so a past slice always holds the same readings and its bar doesn't
+/// change as time moves on; only the newest slice grows.
+func alignedStart(end: Double, width: Double, count: Int) -> Double {
+    (end / width).rounded(.down) * width - Double(count - 1) * width
+}
+
 struct Bin: Identifiable {
     var id: Date { date }
     let date: Date
@@ -159,8 +166,8 @@ final class HistoryStore {
 
     /// Mean CPU per runner per bin, zero-filled so stacked areas line up. Only runners that used CPU are included.
     func runnerCPU(runners: [String], period: Period, count: Int = 120, now: Date = Date()) -> [RunnerCPUPoint] {
-        let end = now.timeIntervalSince1970, start = end - period.seconds
-        let width = period.seconds / Double(count)
+        let end = now.timeIntervalSince1970, width = period.seconds / Double(count)
+        let start = alignedStart(end: end, width: width, count: count)
         var n = [Int](repeating: 0, count: count)
         var sums: [String: [Double]] = [:]
         var jobs: [String: [String?]] = [:]
@@ -188,8 +195,8 @@ final class HistoryStore {
     /// Harrison's laptop per bin: cores used by CI runners and by everything else (total minus CI), for bins where the
     /// laptop answered. Bins without a reading are zero, so offline reads as empty.
     func laptopCPU(runners: [String], period: Period, count: Int = 120, now: Date = Date()) -> [RunnerCPUPoint] {
-        let end = now.timeIntervalSince1970, start = end - period.seconds
-        let width = period.seconds / Double(count)
+        let end = now.timeIntervalSince1970, width = period.seconds / Double(count)
+        let start = alignedStart(end: end, width: width, count: count)
         var n = [Int](repeating: 0, count: count), reads = n
         var ci = [Double](repeating: 0, count: count), total = ci
         let wanted = Set(runners)
@@ -218,8 +225,8 @@ final class HistoryStore {
 
     /// One laptop reading (battery, power, temperature, fan or GPU) averaged per bin, for bins that have it.
     func laptopSeries(_ key: KeyPath<Sample, Double?>, period: Period, count: Int = 90, now: Date = Date()) -> [(date: Date, value: Double)] {
-        let end = now.timeIntervalSince1970, start = end - period.seconds
-        let width = period.seconds / Double(count)
+        let end = now.timeIntervalSince1970, width = period.seconds / Double(count)
+        let start = alignedStart(end: end, width: width, count: count)
         var sum = [Double](repeating: 0, count: count), n = [Int](repeating: 0, count: count)
         for s in samples where s.t >= start && s.t <= end {
             guard let v = s[keyPath: key] else { continue }
@@ -233,8 +240,8 @@ final class HistoryStore {
 
     /// Harrison's laptop's GPU load (%) per bin, for bins where the laptop answered.
     func laptopGPU(period: Period, count: Int = 120, now: Date = Date()) -> [RunnerCPUPoint] {
-        let end = now.timeIntervalSince1970, start = end - period.seconds
-        let width = period.seconds / Double(count)
+        let end = now.timeIntervalSince1970, width = period.seconds / Double(count)
+        let start = alignedStart(end: end, width: width, count: count)
         var n = [Int](repeating: 0, count: count), reads = n
         var sum = [Double](repeating: 0, count: count)
         var seen = false
@@ -262,8 +269,8 @@ final class HistoryStore {
     /// CPU per repo / branch / workflow / job: stacked points for the top groups and a ranking by core-hours.
     func cpuByGroup(_ group: CPUGroup, period: Period, count: Int = 120, top: Int = 8, now: Date = Date())
         -> (points: [RunnerCPUPoint], ranking: [GroupUsage]) {
-        let end = now.timeIntervalSince1970, start = end - period.seconds
-        let width = period.seconds / Double(count)
+        let end = now.timeIntervalSince1970, width = period.seconds / Double(count)
+        let start = alignedStart(end: end, width: width, count: count)
         let inRange = samples.filter { $0.t >= start && $0.t <= end && $0.c != nil }
         var n = [Int](repeating: 0, count: count)
         var sums: [String: [Double]] = [:]
@@ -297,8 +304,8 @@ final class HistoryStore {
 
     /// Up to `count` bins covering the period. Peak queued/running per bin, mean CPU.
     func bins(bucket: Bucket, period: Period, count: Int = 120, now: Date = Date()) -> [Bin] {
-        let end = now.timeIntervalSince1970, start = end - period.seconds
-        let width = period.seconds / Double(count)
+        let end = now.timeIntervalSince1970, width = period.seconds / Double(count)
+        let start = alignedStart(end: end, width: width, count: count)
         var q = [Double](repeating: -1, count: count), r = q
         var cpuSum = [Double](repeating: 0, count: count), cpuN = [Int](repeating: 0, count: count)
         var jobs = [JobRefs?](repeating: nil, count: count), busiest = [Double](repeating: -1, count: count)

@@ -30,6 +30,25 @@ final class Store: ObservableObject {
         didSet { if persist { UserDefaults.standard.set(period.rawValue, forKey: "period") } }
     }
     let history = HistoryStore()
+    /// Successful job durations, for the running jobs' progress estimates.
+    let durations = Durations()
+
+    /// Fraction of the machine's cores busy right now: the laptop's whole CPU, or this Mac's CI runners (its own and the
+    /// Linux VM's) for the Mac and VM, the same measure the stored runs use.
+    func loadNow(_ bucket: Bucket) -> Double? {
+        switch bucket {
+        case .harrison: return laptop.map { $0.busy / max(1, $0.cpus) }
+        case .mac, .linux:
+            return cpu.filter { !Bucket.isHarrison(name: $0.key) }.values.reduce(0, +) / hostCoreCount
+        default: return nil
+        }
+    }
+
+    func estimate(_ job: Job) -> Estimate? {
+        let bucket = Bucket.classify(job.labels, runners: snapshot.runners, runnerName: job.runnerName)
+        return durations.estimate(key: jobKey(repo: job.repo, workflow: job.workflow, name: job.name),
+                                  bucket: bucket.key, loadNow: loadNow(bucket))
+    }
     /// Snapshot mode turns this off so its settings don't change the app's.
     var persist = true
     /// CPU priorities chosen by right-clicking a job.
@@ -331,24 +350,49 @@ struct JobRow: View {
                         Text(l3).font(.s(11)).foregroundStyle(.tertiary).lineLimit(1)
                     }
                     if let t = job.t3 { T3Button(link: t) }
-                    if let p = job.steps, job.isRunning {
-                        HStack(spacing: 6) {
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Color.primary.opacity(0.12))
-                                Capsule().fill(runnerColor ?? Color.blue)
-                                    .frame(width: 90 * UIScale * CGFloat(p.done) / CGFloat(max(p.total, 1)))
-                            }
-                            .frame(width: 90 * UIScale, height: 4 * UIScale)
-                            Text("step \(min(p.done + 1, p.total))/\(p.total)\(p.current.map { ": \(tidyStep($0))" } ?? "")")
-                                .font(.s(10)).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
+                    if job.isRunning { progress }
                 }
             }
             .contentShape(Rectangle())
             .onTapGesture { if let u = job.url { NSWorkspace.shared.open(u) } }
             .priorityMenu(job, store)
         .help(job.labels.joined(separator: ", "))
+    }
+
+    /// Progress by time, not steps (one step, such as the end-to-end tests, can be most of a job): time so far
+    /// against the typical length of this job's recent successful runs, adjusted for how busy the machine is now. With
+    /// no history yet, just the current step and no bar.
+    @ViewBuilder private var progress: some View {
+        let step = job.steps.flatMap { p in p.current.map { "step \(min(p.done + 1, p.total))/\(p.total): \(tidyStep($0))" } }
+        if let e = store.estimate(job), let start = job.startedAt {
+            let elapsed = Date().timeIntervalSince(start)
+            let over = elapsed > e.expected
+            let fraction = min(over ? 1 : 0.97, elapsed / max(1, e.expected))
+            HStack(spacing: 6) {
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.12))
+                    Capsule().fill(over ? Color.orange : (runnerColor ?? Color.blue))
+                        .frame(width: 90 * UIScale * CGFloat(fraction))
+                }
+                .frame(width: 90 * UIScale, height: 4 * UIScale)
+                Text(over ? "+\(shortDuration(elapsed - e.expected)) over typical" : "~\(shortDuration(e.expected - elapsed)) left")
+                    .font(.s(10, .semibold).monospacedDigit()).foregroundStyle(over ? Color.orange : Color.secondary)
+                if let step { Text("· " + step).font(.s(10)).foregroundStyle(.tertiary).lineLimit(1) }
+            }
+            .help(estimateHelp(e, elapsed: elapsed))
+        } else if let step {
+            Text(step + " · no timing history yet").font(.s(10)).foregroundStyle(.tertiary).lineLimit(1)
+        }
+    }
+
+    private func estimateHelp(_ e: Estimate, elapsed: Double) -> String {
+        var lines = ["Typical \(shortDuration(e.typical)): median of the last \(e.runs) successful runs"
+                     + (e.sameMachine ? " on this kind of machine" : " (any machine; too few on this one)")]
+        if let u = e.usualLoad, let n = e.loadNow {
+            lines.append(String(format: "Machine %.0f%% busy now vs %.0f%% during those runs: ×%.2f", 100 * n, 100 * u, e.factor))
+        }
+        lines.append("Expected \(shortDuration(e.expected)), running \(shortDuration(elapsed))")
+        return lines.joined(separator: "\n")
     }
 
     private var timing: String {

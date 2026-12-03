@@ -27,6 +27,10 @@ final class GitHubClient: @unchecked Sendable {
     /// Jobs per run, with the run's updated_at when fetched. A run whose updated_at hasn't moved reuses its jobs for
     /// up to 2 minutes (step progress can lag that long); queued/started/finished changes move updated_at.
     private var jobCache: [Int: (updated: String, at: Date, jobs: [String: Any])] = [:]
+    /// Successful jobs seen finishing (timing history), until main drains them.
+    private var finished: [FinishedJob] = []
+    /// Jobs of finished runs fetched for timing history; they never change.
+    private var finishedRunJobs: [Int: [[String: Any]]] = [:]
 
     init() {
         if let data = try? Data(contentsOf: Self.etagFile),
@@ -164,7 +168,13 @@ final class GitHubClient: @unchecked Sendable {
             }
             for j in obj?["jobs"] as? [[String: Any]] ?? [] {
                 let status = j["status"] as? String ?? ""
-                guard status != "completed" else { continue }
+                if status == "completed" {
+                    // Free timing history: jobs that finished while their run is still going.
+                    if let f = Self.finished(j, repo: repo, workflow: run["name"] as? String ?? "workflow") {
+                        lock.withLock { finished.append(f) }
+                    }
+                    continue
+                }
                 let steps = j["steps"] as? [[String: Any]] ?? []
                 let progress: StepProgress? = steps.isEmpty ? nil : StepProgress(
                     done: steps.filter { ($0["status"] as? String) == "completed" }.count,
@@ -192,6 +202,39 @@ final class GitHubClient: @unchecked Sendable {
             }
         }
         return jobs
+    }
+
+    /// A successful finished job from a jobs response, for timing history.
+    static func finished(_ j: [String: Any], repo: String, workflow: String) -> FinishedJob? {
+        guard (j["conclusion"] as? String) == "success", let id = j["id"] as? Int,
+              let start = parseDate(j["started_at"]), let end = parseDate(j["completed_at"]), end > start else { return nil }
+        return FinishedJob(id: id, repo: repo, workflow: workflow, name: j["name"] as? String ?? "job",
+                           labels: j["labels"] as? [String] ?? [],
+                           runnerName: (j["runner_name"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                           started: start, completed: end)
+    }
+
+    /// Finished jobs seen since the last call.
+    func drainFinished() -> [FinishedJob] {
+        lock.withLock { defer { finished = [] }; return finished }
+    }
+
+    /// Timing history for one workflow: the jobs of its last `limit` successful runs. The runs list is ETag-cached and
+    /// a finished run's jobs never change, so they're kept for the life of the app.
+    func successfulJobs(repo: String, workflow: String, limit: Int = 6) async -> [FinishedJob] {
+        guard let obj = try? await get("/repos/\(repo)/actions/runs?status=success&per_page=50") as? [String: Any] else { return [] }
+        let runs = (obj["workflow_runs"] as? [[String: Any]] ?? []).filter { ($0["name"] as? String) == workflow }.prefix(limit)
+        var out: [FinishedJob] = []
+        for run in runs {
+            guard let id = run["id"] as? Int else { continue }
+            var jobs = lock.withLock { finishedRunJobs[id] }
+            if jobs == nil, let o = try? await get("/repos/\(repo)/actions/runs/\(id)/jobs?filter=latest&per_page=100") as? [String: Any] {
+                jobs = o["jobs"] as? [[String: Any]] ?? []
+                lock.withLock { finishedRunJobs[id] = jobs }
+            }
+            out += (jobs ?? []).compactMap { Self.finished($0, repo: repo, workflow: workflow) }
+        }
+        return out
     }
 
     /// Self-hosted runners for each owner. Org endpoint first; personal accounts fall back to per-repo.
