@@ -13,7 +13,7 @@ Jobs are matched to your registered self-hosted runners by label, so custom labe
 
 ![Panel](docs/panel.png)
 
-The menu bar shows a live bar graph of CI CPU for the last 5 minutes (Linux runners green, Mac runners blue, full height = all of this Mac's cores), the CI CPU as a percentage of this Mac, and queue counts like `Mac 3⏳1▶  BS 2▶` (queued ⏳, running ▶). Esc or a click anywhere else closes the panel. A second menu bar item shows Harrison's laptop (only when `laptopHost` is set): a bar graph of the last 5 minutes (CI green, the rest of Harrison's use orange, full height = the laptop's CPUs) and its total CPU %, or a dimmed "—" while it is off or asleep. Clicking either item opens the same panel. Click it for a panel (two columns when the screen is wide enough; it grows to fit the screen and closes when you click anywhere else) with:
+The menu bar shows a live bar graph of CI CPU for the last 5 minutes (Linux runners green, Mac runners blue, full height = all of this Mac's cores), the CI CPU as a percentage of this Mac, and queue counts like `Mac 3⏳1▶  BS 2▶` (queued ⏳, running ▶). Esc or a click anywhere else closes the panel. The same item then shows Harrison's laptop (only when `laptopHost` is set), labelled `Harrison`: a bar graph of the last 5 minutes (CI green, the rest of Harrison's use orange, full height = the laptop's CPUs) and its total CPU %, or a dimmed "—" while it is off or asleep. The Mac's part is labelled `Mac`. Click it for a panel (two columns when the screen is wide enough; it grows to fit the screen and closes when you click anywhere else) with:
 
 - every queued and running job: repo, workflow and run number, branch, who triggered it, commit title, wait or run time, current step, and **CPU cores the job is using**
 - your self-hosted runners and whether each is busy, idle or offline, with live CPU
@@ -72,7 +72,7 @@ Optional `~/.config/ciqueuebar/config.json`:
 }
 ```
 
-`laptopHost` is the `sshCpuHosts` entry that is Harrison's laptop (same arguments): it adds whole-machine CPU, the laptop menu bar item, and keeps it out of the VM's priority changes. Keep the VM entry first.
+`laptopHost` is the `sshCpuHosts` entry that is Harrison's laptop (same arguments): it adds whole-machine CPU, the laptop's part of the menu bar item, and keeps it out of the VM's priority changes. Keep the VM entry first.
 
 Without `repos`, it scans your repos (owned, collaborator, org member) pushed within `recentDays`.
 
