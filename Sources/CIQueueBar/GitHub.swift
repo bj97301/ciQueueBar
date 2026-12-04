@@ -340,7 +340,7 @@ final class GitHubClient: @unchecked Sendable {
         let owners = Set(repos.compactMap { $0.split(separator: "/").first.map(String.init) })
         async let runners = runners(owners: owners, repos: repos)
         var s = Snapshot()
-        t3.refresh(dbPath: config.t3StateDb)
+        await t3.refreshAsync(dbPath: config.t3StateDb)
         s.jobs = await jobs.map { j in
             var j = j
             j.t3 = t3.link(repo: j.repo, branch: j.branch, prNumbers: j.prNumbers)

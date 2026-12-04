@@ -20,6 +20,8 @@ final class T3Index: @unchecked Sendable {
     private var loadedAt: Date = .distantPast
     private var repoForRoot: [String: String?] = [:]
     private let lock = NSLock()
+    private let refreshQueue = DispatchQueue(label: "com.bj97301.ciqueuebar.t3", qos: .utility)
+    private var inFlight = false
 
     static let defaultBranches: Set<String> = ["main", "master", "production", "dev", "develop", "staging"]
 
@@ -27,16 +29,63 @@ final class T3Index: @unchecked Sendable {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".t3/userdata")
     }
 
-    /// Reloads at most every 30 seconds.
+    /// Reloads at most every 30 seconds (synchronous; used by CLI `--match`).
     func refresh(dbPath: String?) {
-        lock.lock(); defer { lock.unlock() }
-        guard Date().timeIntervalSince(loadedAt) > 30 else { return }
-        loadedAt = Date()
-        envId = (try? String(contentsOf: home.appendingPathComponent("environment-id"), encoding: .utf8))?
+        let shouldRun: Bool = lock.withLock {
+            guard !inFlight, Date().timeIntervalSince(loadedAt) > 30 else { return false }
+            inFlight = true
+            return true
+        }
+        guard shouldRun else { return }
+        refreshQueue.sync { self.performRefresh(dbPath: dbPath) }
+    }
+
+    /// Reloads on a background queue and waits at most `wait` seconds so a slow disk or pending macOS volume
+    /// permission prompt on `~/.t3` never stalls GitHub polling, history recording, or `latest.json`.
+    func refreshAsync(dbPath: String?, wait: TimeInterval = 0.5) async {
+        let shouldRun: Bool = lock.withLock {
+            guard !inFlight, Date().timeIntervalSince(loadedAt) > 30 else { return false }
+            inFlight = true
+            return true
+        }
+        guard shouldRun else { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            var resumed = false
+            let finish = {
+                let go: Bool = self.lock.withLock {
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+                if go { cont.resume() }
+            }
+            refreshQueue.async {
+                self.performRefresh(dbPath: dbPath)
+                finish()
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + wait) {
+                finish()
+            }
+        }
+    }
+
+    /// Runs on `refreshQueue` with `lock` NOT held during file/SQLite I/O.
+    private func performRefresh(dbPath: String?) {
+        defer {
+            lock.withLock {
+                loadedAt = Date()
+                inFlight = false
+            }
+        }
+        let newEnvId = (try? String(contentsOf: home.appendingPathComponent("environment-id"), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let path = dbPath.map { ($0 as NSString).expandingTildeInPath } ?? home.appendingPathComponent("statev2.sqlite").path
         var db: OpaquePointer?
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { sqlite3_close(db); return }
+        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            sqlite3_close(db)
+            if let newEnvId { lock.withLock { envId = newEnvId } }
+            return
+        }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 500)
 
@@ -66,8 +115,11 @@ final class T3Index: @unchecked Sendable {
                 }
             }
         }
-        byPR = pr
-        byBranch = branch
+        lock.withLock {
+            envId = newEnvId
+            byPR = pr
+            byBranch = branch
+        }
     }
 
     func link(repo: String, branch: String?, prNumbers: [Int]) -> T3Link? {
