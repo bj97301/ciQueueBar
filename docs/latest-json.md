@@ -36,6 +36,11 @@
     }
   },
   "topJobs": [ Job ],                // running jobs with CPU > 0, most CPU first (the CPU card's "Right now")
+  "mac": {                           // optional: this Mac as a whole (every process); absent until two readings
+    "totalCpuCores": 6.4, "ciCpuCores": 3.5, "otherCpuCores": 2.9, "totalCoresCount": 20,   // CI = Mac runners + Linux VM runners
+    "topCpu": [ { "name": "com.apple.Virtualization.VirtualMachine", "pct": 14.2, "count": 1 } ],   // up to 6; pct of the whole Mac
+    "topMem": [ { "name": "node", "gb": 3.1, "count": 40 } ]                                         // up to 6
+  },
   "laptop": {                        // optional: present when Harrison's laptop is configured
     "online": true, "lastSeenAt": 1796333890,
     "totalCpuCores": 10.7, "ciCpuCores": 10.5, "totalCoresCount": 12,

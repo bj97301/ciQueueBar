@@ -907,10 +907,21 @@ struct LaptopProcessesView: View {
     let cpus: Double
 
     var body: some View {
+        ProcessesView(topCPU: sensors.topCPU, topMem: sensors.memory?.top ?? [], cpus: cpus)
+    }
+}
+
+/// Top programs by CPU (% of the whole machine) and by memory, two columns like iStat Menus.
+struct ProcessesView: View {
+    let topCPU: [(name: String, cores: Double, count: Int)]
+    let topMem: [(name: String, bytes: Double, count: Int)]
+    let cpus: Double
+
+    var body: some View {
         HStack(alignment: .top, spacing: 20 * UIScale) {
-            column("TOP CPU", sensors.topCPU.map { ($0.name, $0.count, String(format: "%.1f%%", 100 * $0.cores / max(1, cpus))) },
+            column("TOP CPU", topCPU.map { ($0.name, $0.count, String(format: "%.1f%%", 100 * $0.cores / max(1, cpus))) },
                    empty: "measuring (needs two readings)")
-            column("TOP MEMORY", (sensors.memory?.top ?? []).map { ($0.name, $0.count, gb($0.bytes)) }, empty: "—")
+            column("TOP MEMORY", topMem.map { ($0.name, $0.count, gb($0.bytes)) }, empty: "—")
         }
     }
 

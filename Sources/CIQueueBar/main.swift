@@ -21,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var cpuTrail: [(mac: Double, linux: Double)] = []
     private let hostCores = Double(ProcessInfo.processInfo.activeProcessorCount)
     /// Laptop samples accumulated between history records (cores busy overall), like cpuSum.
+    private var macSum = 0.0
+    private var macCount = 0
     private var laptopSum = 0.0
     private var laptopCount = 0
     /// Laptop GPU load (%) accumulated between history records.
@@ -197,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let raw = sampler.sample(sshHosts: hosts, laptopHost: config.laptopHost)
             let laptop = sampler.lastLaptop()
             let sensors = sampler.lastLaptopSensors()
+            let mac = sampler.lastMac()
             // Never record more than a machine's cores in total (see capToHost): this Mac's for the Mac and the
             // Linux VM, the laptop's own for its runners.
             let isLaptop: (String) -> Bool = { Bucket.isHarrison(name: $0) }
@@ -212,6 +215,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.cpuCount += 1
                 self.store.laptop = laptop
                 self.store.laptopSensors = sensors
+                self.store.mac = mac
+                if let m = mac { self.macSum += m.busy; self.macCount += 1 }
                 if let g = sensors?.gpuBusy { self.gpuSum += g; self.gpuCount += 1 }
                 if let s = sensors {
                     let readings: [(String, Double?)] = [
@@ -279,11 +284,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let laptop = laptopCount > 0 ? laptopSum / Double(laptopCount) : nil
         laptopSum = 0; laptopCount = 0
+        let macMean = macCount > 0 ? macSum / Double(macCount) : nil
+        macSum = 0; macCount = 0
         let gpu = gpuCount > 0 ? gpuSum / Double(gpuCount) : nil
         gpuSum = 0; gpuCount = 0
         var sample = Sample(t: Date().timeIntervalSince1970, b: b, c: mean.filter { $0.value >= 0.05 }, j: refs, u: usage,
                             h: laptop, g: gpu)
         let avg = readoutSums.compactMapValues { $0.n > 0 ? $0.sum / Double($0.n) : nil }
+        sample.m = macMean
         sample.lb = avg["lb"]; sample.lw = avg["lw"]; sample.lt = avg["lt"]; sample.lf = avg["lf"]
         readoutSums = [:]
         store.history.append(sample)
@@ -427,6 +435,7 @@ func renderSnapshot(to path: String, period: Period?, group: CPUGroup?, hover: (
     store.cpu = sampler.sample(sshHosts: config.sshCpuHosts ?? [], laptopHost: config.laptopHost)
     store.laptop = sampler.lastLaptop()
     store.laptopSensors = sampler.lastLaptopSensors()
+    store.mac = sampler.lastMac()
     store.laptopSeen = store.laptop != nil ? Date() : store.history.laptopLastSeen()
     store.updated = Date()
     let view = PanelView(store: store, scrolls: false)

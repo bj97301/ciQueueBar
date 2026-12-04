@@ -25,6 +25,12 @@ The menu bar shows a live bar graph of CI CPU for the last 5 minutes (Linux runn
 
 ![Hover](docs/hover.png)
 
+**This Mac section (panel only; the menu bar item is unchanged):**
+- **Header:** the whole Mac's CPU (every process, from the kernel's CPU ticks) as cores and %, split into CI and other.
+- **Chart:** a stacked CPU chart over the period, with the Mac's own runners (blue) and the Linux VM's runners (green) under everything else the Mac does (grey). The total is stored in history as `m`. Older samples don't have it, so the chart starts when this version does.
+- **Top programs:** the top 6 by CPU (% of the whole Mac over the last 10 s, from per-process CPU-time deltas in the same `ps` call the runner sampling already makes) and by resident memory, with ×N when several processes share a name.
+- **About the VM:** the VM's own overhead, beyond its runner services, counts as other use.
+
 **Harrison laptop section:** same charts as the other runner types (queued/running, CPU per runner, runner pills, jobs), with one CPU chart: each runner's cores stacked under everything else the laptop does ("Other use", grey: whole-laptop CPU minus the runners). A missed laptop reading (one or two slices, usually an ssh timeout under load) is left out rather than drawn as zero. Each runner keeps one colour everywhere: its band in the chart, its pill (filled busy, ring idle, grey offline), and the icon and progress bar of the job on it. The total comes from `/proc/stat` deltas, read in the same ssh call as the runner units, and is stored in history (`h`, cores busy). Older history has no laptop entries. While the laptop is unreachable the header says "laptop offline · last seen …" and the chart reads empty. Runners are usually stopped, so they show offline until a job needs them.
 
 **Lowering a job or repo:** right-click a self-hosted job (in the job lists or the CPU card's "Right now" list) and choose **Low** for that job or for all of its repo's jobs. A low job shows an orange ⬇︎. Jobs are only ever lowered, never raised above how they run now, and this changes CPU share only: GitHub doesn't let anyone reorder its queue.

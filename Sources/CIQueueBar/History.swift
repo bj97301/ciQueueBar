@@ -13,6 +13,8 @@ struct Sample: Codable {
     /// Harrison's laptop: mean cores busy on the whole machine (CI or not) since the previous sample;
     /// absent when it was unreachable (off, asleep) or on older samples.
     var h: Double? = nil
+    /// This Mac: mean cores busy on the whole machine (every process, CI or not) since the previous sample.
+    var m: Double? = nil
     /// Harrison's laptop: mean GPU load (%) since the previous sample; absent when unreachable.
     var g: Double? = nil
     /// Harrison's laptop, means since the previous sample: battery %, power used (W), CPU temperature (°C), fan %.
@@ -195,6 +197,42 @@ final class HistoryStore {
     /// Harrison's laptop per bin: cores used by CI runners and by everything else (total minus CI), for bins where the
     /// laptop answered. Bins without a reading are zero, so offline reads as empty.
     func laptopCPU(runners: [String], period: Period, count: Int = 120, now: Date = Date()) -> [RunnerCPUPoint] {
+        machineCPU(\.h, runners: runners, period: period, count: count, now: now,
+                   other: "Harrison's other use", missing: "laptop unreachable (off or asleep)")
+    }
+
+    /// This Mac per bin: CI runner cores split into groups (Mac runners, Linux VM) and everything else (total minus CI).
+    func macCPU(groups: [(label: String, runners: [String])], period: Period, count: Int = 120, now: Date = Date()) -> [RunnerCPUPoint] {
+        let end = now.timeIntervalSince1970, width = period.seconds / Double(count)
+        let start = alignedStart(end: end, width: width, count: count)
+        var reads = [Int](repeating: 0, count: count)
+        var total = [Double](repeating: 0, count: count)
+        var ci = [[Double]](repeating: [Double](repeating: 0, count: count), count: groups.count)
+        let sets = groups.map { Set($0.runners) }
+        for s in samples where s.t >= start && s.t <= end {
+            guard let m = s.m else { continue }
+            let i = min(count - 1, Int((s.t - start) / width))
+            reads[i] += 1
+            total[i] += m
+            for (r, v) in s.c ?? [:] { if let g = sets.firstIndex(where: { $0.contains(r) }) { ci[g][i] += v } }
+        }
+        var out: [RunnerCPUPoint] = []
+        for i in 0..<count where reads[i] > 0 {
+            let d = Date(timeIntervalSince1970: start + (Double(i) + 0.5) * width)
+            let n = Double(reads[i]), t = total[i] / n
+            var used = 0.0
+            for (g, grp) in groups.enumerated() {
+                let c = min(max(0, t - used), ci[g][i] / n)
+                used += c
+                out.append(RunnerCPUPoint(date: d, runner: grp.label, label: grp.label, cores: c))
+            }
+            out.append(RunnerCPUPoint(date: d, runner: "Other use", label: "Other use", cores: max(0, t - used)))
+        }
+        return out
+    }
+
+    private func machineCPU(_ key: KeyPath<Sample, Double?>, runners: [String], period: Period, count: Int, now: Date,
+                            other: String, missing: String) -> [RunnerCPUPoint] {
         let end = now.timeIntervalSince1970, width = period.seconds / Double(count)
         let start = alignedStart(end: end, width: width, count: count)
         var n = [Int](repeating: 0, count: count), reads = n
@@ -204,7 +242,7 @@ final class HistoryStore {
         for s in samples where s.t >= start && s.t <= end {
             let i = min(count - 1, Int((s.t - start) / width))
             n[i] += 1
-            guard let h = s.h else { continue }
+            guard let h = s[keyPath: key] else { continue }
             seen = true
             reads[i] += 1
             total[i] += h
@@ -217,8 +255,8 @@ final class HistoryStore {
             let t = reads[i] > 0 ? total[i] / Double(reads[i]) : 0
             let c = min(t, reads[i] > 0 ? ci[i] / Double(reads[i]) : 0)
             out.append(RunnerCPUPoint(date: d, runner: "CI jobs", label: "CI jobs", cores: c,
-                                      detail: reads[i] == 0 ? "laptop unreachable (off or asleep)" : nil))
-            out.append(RunnerCPUPoint(date: d, runner: "Harrison's other use", label: "Other use", cores: max(0, t - c)))
+                                      detail: reads[i] == 0 ? missing : nil))
+            out.append(RunnerCPUPoint(date: d, runner: other, label: "Other use", cores: max(0, t - c)))
         }
         return out
     }

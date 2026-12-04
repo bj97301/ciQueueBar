@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Measures CPU per self-hosted runner, in cores (1.0 = one core fully busy).
 /// - Local runners: sums `ps` CPU over each Runner.Worker process and its descendants, plus the iOS simulator
@@ -62,7 +63,24 @@ struct LaptopMemory: Sendable {
     var usedFraction: Double { total > 0 ? (total - available) / total : 0 }
 }
 
+/// This Mac as a whole: cores busy (all processes, from the kernel's CPU ticks) and its biggest programs.
+struct MacUsage: Sendable {
+    var busy: Double
+    var cpus: Double
+    /// Biggest programs by CPU over the last sample (cores), summed over processes with the same name (count).
+    var topCPU: [(name: String, cores: Double, count: Int)]
+    /// Biggest programs by resident memory (bytes), summed the same way.
+    var topMem: [(name: String, bytes: Double, count: Int)]
+}
+
 final class CPUSampler: @unchecked Sendable {
+    /// Previous whole-Mac CPU tick counters, and each process's CPU time (s) at the previous sample.
+    private var macPrevTicks: (busy: UInt32, total: UInt32)?
+    private var macProcPrev: [Int: Double] = [:]
+    private var macProcPrevAt: Date?
+    private var procNames: [Int: String] = [:]
+    /// This Mac from the last sample; nil until two readings exist.
+    private(set) var mac: MacUsage?
     private var rootNames: [String: String] = [:]
     private var linuxPrev: [String: (ns: UInt64, at: Date)] = [:]
     /// Previous /proc/stat reading of the laptop (busy and total jiffies).
@@ -80,6 +98,11 @@ final class CPUSampler: @unchecked Sendable {
     func lastLocal() -> (pids: [String: [Int32]], nice: [Int32: Int]) {
         lock.lock(); defer { lock.unlock() }
         return (localPids, niceValues)
+    }
+
+    func lastMac() -> MacUsage? {
+        lock.lock(); defer { lock.unlock() }
+        return mac
     }
 
     func lastLaptop() -> (busy: Double, cpus: Double)? {
@@ -108,19 +131,23 @@ final class CPUSampler: @unchecked Sendable {
     }
 
     private func localRunners() -> [String: Double] {
-        guard let text = run("/bin/ps", ["-axo", "pid=,ppid=,pcpu=,nice=,command="]) else { return [:] }
+        guard let text = run("/bin/ps", ["-axo", "pid=,ppid=,pcpu=,nice=,time=,rss=,command="]) else { return [:] }
         var children: [Int: [Int]] = [:]
         var cpu: [Int: Double] = [:]
         var workers: [(pid: Int, path: String)] = []
         var commands: [Int: String] = [:]
         var nice: [Int32: Int] = [:]
+        var cpuTime: [Int: Double] = [:]
+        var rss: [Int: Double] = [:]
         for line in text.split(separator: "\n") {
-            let f = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
-            guard f.count == 5, let pid = Int(f[0]), let ppid = Int(f[1]), let c = Double(f[2]) else { continue }
+            let f = line.split(separator: " ", maxSplits: 6, omittingEmptySubsequences: true)
+            guard f.count == 7, let pid = Int(f[0]), let ppid = Int(f[1]), let c = Double(f[2]) else { continue }
             children[ppid, default: []].append(pid)
             cpu[pid] = c
             nice[Int32(pid)] = Int(f[3]) ?? 0
-            let cmd = String(f[4])
+            if let t = Self.cpuSeconds(f[4]) { cpuTime[pid] = t }
+            rss[pid] = (Double(f[5]) ?? 0) * 1024
+            let cmd = String(f[6])
             commands[pid] = cmd
             if let r = cmd.range(of: "/Runner.Worker") { workers.append((pid, String(cmd[..<r.lowerBound]))) }
         }
@@ -170,7 +197,89 @@ final class CPUSampler: @unchecked Sendable {
         }
         localPids = pids
         niceValues = nice
+        sampleMac(cpuTime: cpuTime, rss: rss, commands: commands)
         return result
+    }
+
+    /// ps "time": minutes:seconds.hundredths, e.g. 83:02.62.
+    private static func cpuSeconds(_ s: Substring) -> Double? {
+        let p = s.split(separator: ":")
+        guard p.count == 2, let m = Double(p[0]), let sec = Double(p[1]) else { return nil }
+        return m * 60 + sec
+    }
+
+    /// Whole-Mac CPU from the kernel's tick counters, and the top programs from each process's CPU-time delta since
+    /// the last sample (a process that started since then counts all its time).
+    private func sampleMac(cpuTime: [Int: Double], rss: [Int: Double], commands: [Int: String]) {
+        let now = Date()
+        let cpus = Double(ProcessInfo.processInfo.activeProcessorCount)
+        var busy: Double?
+        if let t = Self.hostTicks() {
+            if let p = macPrevTicks {
+                let total = t.total &- p.total
+                if total > 0 { busy = Double(t.busy &- p.busy) / Double(total) * cpus }
+            }
+            macPrevTicks = t
+        }
+        var byName: [String: (cores: Double, count: Int)] = [:]
+        if let at = macProcPrevAt, case let dt = now.timeIntervalSince(at), dt > 1 {
+            for (pid, t) in cpuTime {
+                let prev = macProcPrev[pid].flatMap { $0 <= t ? $0 : nil } ?? 0
+                let d = t - prev
+                guard d > 0.001 else { continue }
+                let n = name(pid, commands[pid])
+                byName[n, default: (0, 0)].cores += d / dt
+                byName[n, default: (0, 0)].count += 1
+            }
+        }
+        var memByName: [String: (bytes: Double, count: Int)] = [:]
+        for (pid, b) in rss where b > 0 {
+            let n = name(pid, commands[pid])
+            memByName[n, default: (0, 0)].bytes += b
+            memByName[n, default: (0, 0)].count += 1
+        }
+        procNames = procNames.filter { cpuTime[$0.key] != nil }
+        macProcPrev = cpuTime
+        macProcPrevAt = now
+        guard let busy else { return }
+        mac = MacUsage(
+            busy: min(cpus, max(0, busy)), cpus: cpus,
+            topCPU: byName.sorted { $0.value.cores > $1.value.cores }.prefix(6).map { ($0.key, $0.value.cores, $0.value.count) },
+            topMem: memByName.sorted { $0.value.bytes > $1.value.bytes }.prefix(6).map { ($0.key, $0.value.bytes, $0.value.count) })
+    }
+
+    /// A process's short name (the kernel's), cached per pid; falls back to the command's executable.
+    private func name(_ pid: Int, _ command: String?) -> String {
+        if let n = procNames[pid] { return n }
+        // The executable's file name (full length); the kernel's process name is cut at 32 characters.
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        var n = proc_pidpath(Int32(pid), &path, UInt32(path.count)) > 0
+            ? URL(fileURLWithPath: String(cString: path)).lastPathComponent : ""
+        if n.isEmpty {
+            var buf = [CChar](repeating: 0, count: 256)
+            if proc_name(Int32(pid), &buf, UInt32(buf.count)) > 0 { n = String(cString: buf) }
+        }
+        if n.isEmpty, let c = command {
+            n = URL(fileURLWithPath: String(c.split(separator: " ").first ?? "")).lastPathComponent
+        }
+        if n.isEmpty { n = "pid \(pid)" }
+        procNames[pid] = n
+        return n
+    }
+
+    /// Busy (user + system + nice) and total CPU ticks over all cores since boot.
+    private static func hostTicks() -> (busy: UInt32, total: UInt32)? {
+        var info = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let r = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard r == KERN_SUCCESS else { return nil }
+        let t = info.cpu_ticks   // user, system, idle, nice
+        let busy = t.0 &+ t.1 &+ t.3
+        return (busy, busy &+ t.2)
     }
 
     private func runnerName(root: String) -> String {

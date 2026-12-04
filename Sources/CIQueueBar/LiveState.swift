@@ -18,6 +18,18 @@ struct LiveState: Codable, Equatable {
     /// Running jobs on self-hosted runners, most CPU first (the CPU card's "Right now" list).
     var topJobs: [JobState]
     var laptop: Laptop?
+    /// This Mac as a whole (every process); absent until two readings exist.
+    var mac: Mac?
+
+    struct Mac: Codable, Equatable {
+        var totalCpuCores: Double
+        /// This Mac's own runners plus the Linux VM's runners.
+        var ciCpuCores: Double
+        var otherCpuCores: Double
+        var totalCoresCount: Double
+        var topCpu: [TopCPU]
+        var topMem: [TopMem]
+    }
 
     struct Group: Codable, Equatable {
         var title: String
@@ -169,7 +181,14 @@ extension LiveState {
             updatedAt: (store.updated ?? Date()).timeIntervalSince1970.rounded(), reposCount: s.repoCount,
             apiRemaining: s.rateRemaining, apiLimit: s.rateLimit, macCores: hostCoreCount, error: store.error,
             groupOrder: Bucket.allCases.map(\.key), groups: out, topJobs: top,
-            laptop: laptop(store, harrisonRunners: groups.first { $0.bucket == .harrison }?.runners ?? []))
+            laptop: laptop(store, harrisonRunners: groups.first { $0.bucket == .harrison }?.runners ?? []),
+            mac: store.mac.map { m in
+                let ci = min(m.busy, store.cpu(for: s.runners.filter { Bucket.forRunner($0) == .mac || Bucket.forRunner($0) == .linux }))
+                return Mac(totalCpuCores: r1(m.busy), ciCpuCores: r1(ci), otherCpuCores: r1(max(0, m.busy - ci)),
+                           totalCoresCount: m.cpus,
+                           topCpu: m.topCPU.map { TopCPU(name: $0.name, pct: r1(100 * $0.cores / max(1, m.cpus)), count: $0.count) },
+                           topMem: m.topMem.map { TopMem(name: $0.name, gb: r2($0.bytes / 1e9), count: $0.count) })
+            })
     }
 
     @MainActor private static func laptop(_ store: Store, harrisonRunners: [Runner]) -> Laptop? {

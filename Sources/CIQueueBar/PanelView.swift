@@ -10,6 +10,8 @@ final class Store: ObservableObject {
     @Published var cpu: [String: Double] = [:]
     /// Harrison's laptop right now: cores busy of its total; nil when unreachable (off, asleep) or not yet measured.
     @Published var laptop: (busy: Double, cpus: Double)?
+    /// This Mac as a whole (every process): cores busy and the top programs; nil until two readings exist.
+    @Published var mac: MacUsage?
     /// Harrison's laptop's battery, charge rate, CPU temperature and fan; nil when unreachable.
     @Published var laptopSensors: LaptopSensors?
     /// When the laptop last answered.
@@ -162,10 +164,15 @@ struct PanelView: View {
             // runners on the right. One column: everything in order.
             if store.columns >= 2 {
                 HStack(alignment: .top, spacing: 7 * UIScale) {
-                    sections(visibleGroups.filter { $0.bucket == .mac || $0.bucket == .linux })
+                    VStack(spacing: 7 * UIScale) {
+                        MacSection(store: store)
+                        sections(visibleGroups.filter { $0.bucket == .mac || $0.bucket == .linux })
+                    }
+                    .frame(maxWidth: .infinity, alignment: .top)
                     sections(visibleGroups.filter { $0.bucket != .mac && $0.bucket != .linux })
                 }
             } else {
+                MacSection(store: store)
                 sections(visibleGroups)
             }
         }
@@ -537,5 +544,43 @@ struct HoverOverlay: View {
             }
         }
         .onPreferenceChange(CardHeightKey.self) { cardHeight = $0 }
+    }
+}
+
+/// This Mac as a whole: CI (its own runners and the Linux VM's) against everything else, and the top programs.
+/// Panel only; the menu bar item keeps showing CI CPU.
+struct MacSection: View {
+    @ObservedObject var store: Store
+
+    var body: some View {
+        let runners = store.snapshot.runners
+        let mac = runners.filter { Bucket.forRunner($0) == .mac }.map(\.name)
+        let vm = runners.filter { Bucket.forRunner($0) == .linux }.map(\.name)
+        let ci = store.cpu(for: runners.filter { Bucket.forRunner($0) == .mac || Bucket.forRunner($0) == .linux })
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Label("This Mac", systemImage: "cpu").font(.s(13, .bold))
+                Spacer()
+                if let m = store.mac {
+                    Text("\(cores(m.busy)) of \(Int(m.cpus)) cores · \(Int((100 * m.busy / m.cpus).rounded()))%")
+                        .font(.s(11).monospacedDigit()).foregroundStyle(.teal)
+                    Text("CI \(cores(min(ci, m.busy))) · other \(cores(max(0, m.busy - ci)))")
+                        .font(.s(11).monospacedDigit()).foregroundStyle(.secondary)
+                } else {
+                    Text("measuring…").font(.s(11)).foregroundStyle(.secondary)
+                }
+            }
+            StackedCPUChart(id: "cpu-thismac", title: "Mac CPU cores: CI and other use",
+                            points: store.history.macCPU(groups: [("Mac runners", mac), ("Linux VM runners", vm)],
+                                                         period: store.period),
+                            period: store.period, store: store, cap: hostCoreCount,
+                            runnerColor: ["Mac runners": .blue, "Linux VM runners": .green, "Other use": .gray])
+            if let m = store.mac {
+                ProcessesView(topCPU: m.topCPU, topMem: m.topMem, cpus: m.cpus)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(5 * UIScale)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
     }
 }
